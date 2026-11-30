@@ -6,8 +6,8 @@ name: Check Node Pointer-Compression Image Drift
 # the @datadog/pprof version — and probes Docker Hub for the sig-<hash> tag that
 # publish-node-pc-image records. If that tag is absent (a pin changed, or a new
 # patch of the pinned Node major shipped) it dispatches publish-node-pc-image to
-# rebuild; otherwise it is a no-op, so running daily is cheap. Only the majors the
-# pc variant targets are checked — not "latest Node".
+# rebuild; otherwise it is a no-op, so running daily is cheap. Only the majors in
+# the matrix below are checked — not "latest Node".
 
 on:
   schedule:
