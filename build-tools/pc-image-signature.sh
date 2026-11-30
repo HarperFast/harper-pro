@@ -2,8 +2,10 @@
 # Deterministic content signature over the pointer-compression base image's build
 # inputs. publish-node-pc-image records a `sig-<hash>` tag from it; the daily
 # check-node-pc-image-drift job recomputes it from the repo pins and probes for
-# that tag. Both call THIS script so their hashes agree byte-for-byte — do not
-# reimplement the formula in either workflow.
+# that tag; on v5.3, publish-docker's resolve-pc-base selects its base by it. All
+# call THIS script so their hashes agree byte-for-byte — do not reimplement the
+# formula in a workflow, and keep it identical on every release line: v5.3 looks
+# up bases that main's workflows publish.
 #
 # Usage: pc-image-signature.sh <node-exact> <uws-source-commit> <pprof-version>
 #   node-exact          e.g. 24.18.0 (no leading v)
