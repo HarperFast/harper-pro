@@ -163,6 +163,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Resolve the base built from this branch's uWS and pprof pins
         id: base
+        timeout-minutes: 10
         # The base's pc uWS and pprof binaries must match the packages this branch installs,
         # and its :<major> tag carries whichever release line published it last. Selecting
         # by build-input signature and pinning the digest gives both arches one base built
@@ -176,7 +177,7 @@ jobs:
           if [ -z "$uws_archive" ]; then
             echo "::error::could not parse uWebSockets.js archive commit from package.json ('${uws_url}')"; exit 1
           fi
-          if ! uws_commit=$(curl -fsSL "https://raw.githubusercontent.com/uNetworking/uWebSockets.js/${uws_archive}/source_commit" | tr -d '[:space:]') || [ -z "$uws_commit" ]; then
+          if ! uws_commit=$(curl -fsSL --max-time 30 "https://raw.githubusercontent.com/uNetworking/uWebSockets.js/${uws_archive}/source_commit" | tr -d '[:space:]') || [ -z "$uws_commit" ]; then
             echo "::error::could not fetch source_commit for uWebSockets.js archive ${uws_archive}"; exit 1
           fi
           pprof_version=$(jq -r '.packages["node_modules/@datadog/pprof"].version // empty' package-lock.json)
@@ -184,9 +185,9 @@ jobs:
             echo "::error::could not read @datadog/pprof version from package-lock.json"; exit 1
           fi
           sig=$(build-tools/pc-image-signature.sh "$node_exact" "$uws_commit" "$pprof_version")
-          code=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${repo}/tags/sig-${sig}")
+          code=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${repo}/tags/sig-${sig}")
           if [ "$code" = "404" ]; then
-            # Fails closed by design (harper-pro#1505): no -pc tag moves, the standard images still publish.
+            # Fails closed by design; see harper-pro#1505.
             echo "::error::no ${repo}:sig-${sig}: no base was built from this branch's pins (Node ${node_exact}, uWS ${uws_commit}, pprof ${pprof_version})."
             echo "::error::If those pins equal main's, :${PC_NODE_MAJOR} moved to Node ${node_exact} and its base is still publishing: re-run once sig-${sig} exists."
             echo "::error::Otherwise rebuild the base from this branch's pins with publish-node-pc-image, but only once it can skip the :${PC_NODE_MAJOR} and exact-version tags (harper-pro#1505); as it stands it would replace the base main's -pc images use."
@@ -274,10 +275,13 @@ jobs:
             const until = Date.now() + 200;
             while (Date.now() < until);
             time.stop();
+            const RE2 = require("/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/re2");
+            if (!new RE2("a+b").test("xaab")) {
+              console.error("re2 does not match"); process.exit(1);
+            }
             console.log("Node", process.version, "with pointer compression, heap limit:",
-              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS constructs and pprof profiles");
+              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS constructs, pprof profiles, re2 matches");
           '
-          # The pc uWS and pprof binaries come from the base; its labels name the pins they were built from.
           container=pc-pins
           installed=$(timeout --kill-after=10 60 docker run --rm --init --name "$container" --entrypoint node "$IMAGE" -p '
             const modules = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules";
