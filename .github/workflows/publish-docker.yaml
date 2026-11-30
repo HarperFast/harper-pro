@@ -147,6 +147,7 @@ jobs:
       PC_NODE_MAJOR: '26'
     outputs:
       node-version: ${{ steps.base.outputs.node-version }}
+      node-exact: ${{ steps.base.outputs.node-exact }}
       image: ${{ steps.base.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,12 +186,11 @@ jobs:
             echo "::error::could not read @datadog/pprof version from package-lock.json"; exit 1
           fi
           sig=$(build-tools/pc-image-signature.sh "$node_exact" "$uws_commit" "$pprof_version")
-          code=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${repo}/tags/sig-${sig}")
+          code=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${repo}/tags/sig-${sig}")
           if [ "$code" = "404" ]; then
-            # Fails closed by design; see harper-pro#1505.
             echo "::error::no ${repo}:sig-${sig}: no base was built from this branch's pins (Node ${node_exact}, uWS ${uws_commit}, pprof ${pprof_version})."
             echo "::error::If those pins equal main's, :${PC_NODE_MAJOR} moved to Node ${node_exact} and its base is still publishing: re-run once sig-${sig} exists."
-            echo "::error::Otherwise set node_exact above to a Node ${PC_NODE_MAJOR} patch that has a base for these pins, or rebuild the base from this branch's pins with publish-node-pc-image once it can skip the :${PC_NODE_MAJOR} and exact-version tags (harper-pro#1505); as it stands it would replace the base main's -pc images use."
+            echo "::error::Otherwise, for the next release tag, set node_exact above to a Node ${PC_NODE_MAJOR} patch that has a base for these pins (a re-run of this release uses the tagged workflow), or rebuild the base from this branch's pins with publish-node-pc-image once it can skip the :${PC_NODE_MAJOR} and exact-version tags (harper-pro#1505); as it stands it would replace the base main's -pc images use."
             exit 1
           elif [ "$code" != "200" ]; then
             echo "::error::HTTP ${code} probing ${repo}:sig-${sig}; inconclusive, retry the run"; exit 1
@@ -200,6 +200,7 @@ jobs:
           {
             echo "image=${repo}@${digest}"
             echo "node-version=${PC_NODE_MAJOR}"
+            echo "node-exact=${node_exact}"
           } >> "$GITHUB_OUTPUT"
 
   build-pc:
@@ -247,19 +248,19 @@ jobs:
         timeout-minutes: 30
         env:
           IMAGE: harperfast/harper-pro@${{ steps.build.outputs.digest }}
-          NODE_MAJOR: ${{ needs.resolve-pc-base.outputs.node-version }}
+          NODE_EXACT: ${{ needs.resolve-pc-base.outputs.node-exact }}
           REPLACEMENTS: 100
         run: |
           set -euo pipefail
           container=pc-smoke
           trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
           docker pull --quiet "$IMAGE"
-          timeout --kill-after=10 120 docker run --rm --init --name "$container" --env NODE_MAJOR --entrypoint node "$IMAGE" -e '
+          timeout --kill-after=10 120 docker run --rm --init --name "$container" --env NODE_EXACT --entrypoint node "$IMAGE" -e '
             if (process.config.variables.v8_enable_pointer_compression !== 1) {
               console.error("pointer compression NOT enabled"); process.exit(1);
             }
-            if (process.versions.node.split(".")[0] !== process.env.NODE_MAJOR) {
-              console.error("Node " + process.version + ", expected major " + process.env.NODE_MAJOR); process.exit(1);
+            if (process.versions.node !== process.env.NODE_EXACT) {
+              console.error("Node " + process.version + ", the base signature names " + process.env.NODE_EXACT); process.exit(1);
             }
             const uws = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/uWebSockets.js";
             if (!require("fs").existsSync(uws + "/.pointer-compression-build")) {
