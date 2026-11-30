@@ -45,12 +45,13 @@ async function startWorker() {
 	const worker = new Worker(new URL(import.meta.url));
 	const id = worker.threadId;
 	let acknowledgedExit = false;
-	const progressWaiters = [];
+	let ready;
+	let ran;
 	worker.on('message', (message) => {
 		if (message === 'exiting') acknowledgedExit = true;
-		else for (const resolve of progressWaiters.splice(0)) resolve();
+		else if (message === 'ran') ran?.();
+		else ready?.();
 	});
-	const nextProgress = () => new Promise((resolve) => progressWaiters.push(resolve));
 	const exited = new Promise((resolve) => {
 		worker.on('exit', (code) => {
 			if (!acknowledgedExit) fail(`worker ${id} exited with code ${code} before it was retired`);
@@ -59,9 +60,15 @@ async function startWorker() {
 		});
 	});
 	worker.on('error', (error) => fail(`worker ${id} failed: ${error?.stack ?? error}`));
-	await nextProgress();
+	await new Promise((resolve) => (ready = resolve));
+	ready = undefined;
 	return {
-		nextProgress,
+		/** Resolves once the worker has called into wasm after this request. */
+		run() {
+			const done = new Promise((resolve) => (ran = resolve));
+			worker.postMessage('run');
+			return done;
+		},
 		retire() {
 			worker.postMessage('exit');
 			return exited;
@@ -71,15 +78,16 @@ async function startWorker() {
 
 if (isMainThread) {
 	const arg = process.argv[2] ?? '40';
-	if (!/^[1-9]\d*$/.test(arg)) fail(`replacements must be a positive integer, got ${arg}`);
 	const replacements = Number(arg);
+	if (!/^[1-9]\d*$/.test(arg) || !Number.isSafeInteger(replacements))
+		fail(`replacements must be a positive integer, got ${arg}`);
 	let older = await startWorker();
 	for (let i = 0; i < replacements; i++) {
-		// The newer worker has already called into wasm (its first progress) while the older one is
-		// alive; the defect shows on its next call after the older one is gone.
+		// The newer worker has already called into wasm while the older one is alive; the defect shows
+		// on its next call after the older one is gone.
 		const newer = await startWorker();
 		await older.retire();
-		await newer.nextProgress();
+		await newer.run();
 		older = newer;
 	}
 	await older.retire();
@@ -88,7 +96,12 @@ if (isMainThread) {
 	const run = () => parentPort.postMessage(callImportInLoop());
 	run();
 	setInterval(run, 5);
-	parentPort.on('message', () => {
+	parentPort.on('message', (message) => {
+		if (message === 'run') {
+			callImportInLoop();
+			parentPort.postMessage('ran');
+			return;
+		}
 		parentPort.postMessage('exiting');
 		process.exit(0);
 	});
