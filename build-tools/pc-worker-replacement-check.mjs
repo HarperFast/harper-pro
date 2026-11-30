@@ -44,22 +44,23 @@ function fail(message) {
 	process.exit(1);
 }
 
-/** Starts a worker, resolves once its first wasm workload has run, to a function that retires it. */
 async function startWorker() {
 	const worker = new Worker(new URL(import.meta.url));
 	const id = worker.threadId;
-	let retiring = false;
+	let acknowledgedExit = false;
 	const exited = new Promise((resolve) => {
 		worker.on('exit', (code) => {
-			if (!retiring) fail(`worker ${id} exited with code ${code} before it was retired`);
+			if (!acknowledgedExit) fail(`worker ${id} exited with code ${code} before it was retired`);
 			if (code !== 0) fail(`worker ${id} exited with code ${code}`);
 			resolve();
 		});
 	});
 	worker.on('error', (error) => fail(`worker ${id} failed: ${error?.stack ?? error}`));
 	await new Promise((resolve) => worker.once('message', resolve));
+	worker.on('message', (message) => {
+		if (message === 'exiting') acknowledgedExit = true;
+	});
 	return () => {
-		retiring = true;
 		worker.postMessage('exit');
 		return exited;
 	};
@@ -79,6 +80,9 @@ if (isMainThread) {
 	console.log(`${replacements} worker replacements survived on Node ${process.version}`);
 } else {
 	parentPort.postMessage(callImportInLoop());
-	setInterval(callImportInLoop, 50);
-	parentPort.on('message', () => process.exit(0));
+	setInterval(callImportInLoop, 5);
+	parentPort.on('message', () => {
+		parentPort.postMessage('exiting');
+		process.exit(0);
+	});
 }

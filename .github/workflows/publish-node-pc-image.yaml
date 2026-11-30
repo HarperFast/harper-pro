@@ -17,7 +17,6 @@ on:
       node-version:
         description: 'Node major version (tag of docker.io/node to mirror)'
         required: true
-        default: '24'
       uws-source-commit:
         description: 'uWebSockets.js source commit (the source_commit file inside the binaries tarball pinned in package.json)'
         required: true
