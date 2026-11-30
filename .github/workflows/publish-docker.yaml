@@ -241,7 +241,7 @@ jobs:
             RUN_IMAGE=${{ needs.resolve-pc-base.outputs.image }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=harperfast/harper-pro,push-by-digest=true,name-canonical=true,push=true
-      # A failure here publishes no -pc tag: the digest is never uploaded for merge-pc.
+      # Keep before "Upload digest": a failure here must leave merge-pc nothing to tag.
       - name: Verify pointer compression, rebuilt uWS and pprof, and worker replacement
         timeout-minutes: 30
         env:
@@ -251,7 +251,7 @@ jobs:
         run: |
           set -euo pipefail
           docker pull --quiet "$IMAGE"
-          timeout 120 docker run --rm --env NODE_MAJOR --entrypoint node "$IMAGE" -e '
+          timeout --kill-after=10 120 docker run --rm --init --env NODE_MAJOR --entrypoint node "$IMAGE" -e '
             if (process.config.variables.v8_enable_pointer_compression !== 1) {
               console.error("pointer compression NOT enabled"); process.exit(1);
             }
@@ -275,9 +275,21 @@ jobs:
             console.log("Node", process.version, "with pointer compression, heap limit:",
               require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS constructs and pprof profiles");
           '
+          # The pc uWS and pprof binaries come from the base; its labels name the pins they were built from.
+          installed=$(docker run --rm --entrypoint node "$IMAGE" -p '
+            const modules = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules";
+            require("fs").readFileSync(modules + "/uWebSockets.js/source_commit", "utf8").trim() + " " +
+              require(modules + "/@datadog/pprof/package.json").version;
+          ')
+          read -r installed_uws installed_pprof <<<"$installed"
+          base_uws=$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.harperfast.pc.uws-source-commit"}}')
+          base_pprof=$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.harperfast.pc.pprof-version"}}')
+          if [ -z "$base_uws" ] || [ "$base_uws" != "$installed_uws" ] || [ -z "$base_pprof" ] || [ "$base_pprof" != "$installed_pprof" ]; then
+            echo "::error::pc base binaries built for uWS ${base_uws:-unlabeled} and pprof ${base_pprof:-unlabeled}; the image installs uWS ${installed_uws} and pprof ${installed_pprof}"; exit 1
+          fi
           for run in $(seq 10); do
             rc=0
-            out=$(timeout --kill-after=10 300 docker run --rm --name "pc-worker-check-${run}" --entrypoint node \
+            out=$(timeout --kill-after=10 300 docker run --rm --init --name "pc-worker-check-${run}" --entrypoint node \
               -v "${GITHUB_WORKSPACE}/build-tools/pc-worker-replacement-check.mjs:/check.mjs:ro" \
               "$IMAGE" /check.mjs "$REPLACEMENTS" 2>&1) || rc=$?
             if [ "$rc" -ne 0 ]; then
@@ -315,7 +327,6 @@ jobs:
         with:
           path: /tmp/digests
           pattern: digest-pc-*
-          merge-multiple: true
       - name: Setup Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -336,14 +347,26 @@ jobs:
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
-          platforms=$(for digest in *; do
-            docker buildx imagetools inspect "harperfast/harper-pro@sha256:${digest}" --format '{{json .Image}}' | jq -r '.os + "/" + .architecture'
-          done | sort | paste -sd ' ')
-          if [ "$platforms" != "linux/amd64 linux/arm64" ]; then
-            echo "::error::expected one verified pc digest per platform (linux/amd64 linux/arm64), got: ${platforms}"; exit 1
-          fi
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf 'harperfast/harper-pro@sha256:%s ' *)
+          set -euo pipefail
+          # Tag exactly the digest each build-pc leg verified: one per architecture, from that leg's artifact.
+          refs=()
+          for arch in amd64 arm64; do
+            shopt -s nullglob
+            dirs=(digest-pc-*-"${arch}")
+            files=("${dirs[0]:-missing}"/*)
+            shopt -u nullglob
+            if [ "${#dirs[@]}" -ne 1 ] || [ "${#files[@]}" -ne 1 ]; then
+              echo "::error::expected one ${arch} pc digest artifact holding one digest"; exit 1
+            fi
+            digest=$(basename "${files[0]}")
+            platform=$(docker buildx imagetools inspect "harperfast/harper-pro@sha256:${digest}" --format '{{json .Image}}' |
+              jq -er 'if has("os") then .os + "/" + .architecture else keys | join(",") end')
+            if [ "$platform" != "linux/${arch}" ]; then
+              echo "::error::pc digest ${digest} from the ${arch} leg is ${platform}"; exit 1
+            fi
+            refs+=("harperfast/harper-pro@sha256:${digest}")
+          done
+          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") "${refs[@]}"
       - name: Inspect image
         run: |
           docker buildx imagetools inspect harperfast/harper-pro:${{ steps.meta.outputs.version }}
