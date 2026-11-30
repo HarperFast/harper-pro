@@ -8,9 +8,6 @@
  * an http worker restart once an application's .ts files are stripped by amaro, which is
  * WebAssembly. Plain JavaScript on purpose, so the only WebAssembly loaded is the probe below.
  *
- * Exits 0 only when every worker started, then exited cleanly when asked; any worker error,
- * unrequested or non-zero exit, or process crash fails it.
- *
  * Usage: node pc-worker-replacement-check.mjs [replacements=40]
  */
 import { Worker, isMainThread, parentPort } from 'node:worker_threads';
@@ -48,6 +45,12 @@ async function startWorker() {
 	const worker = new Worker(new URL(import.meta.url));
 	const id = worker.threadId;
 	let acknowledgedExit = false;
+	const progressWaiters = [];
+	worker.on('message', (message) => {
+		if (message === 'exiting') acknowledgedExit = true;
+		else for (const resolve of progressWaiters.splice(0)) resolve();
+	});
+	const nextProgress = () => new Promise((resolve) => progressWaiters.push(resolve));
 	const exited = new Promise((resolve) => {
 		worker.on('exit', (code) => {
 			if (!acknowledgedExit) fail(`worker ${id} exited with code ${code} before it was retired`);
@@ -56,31 +59,36 @@ async function startWorker() {
 		});
 	});
 	worker.on('error', (error) => fail(`worker ${id} failed: ${error?.stack ?? error}`));
-	await new Promise((resolve) => worker.once('message', resolve));
-	worker.on('message', (message) => {
-		if (message === 'exiting') acknowledgedExit = true;
-	});
-	return () => {
-		worker.postMessage('exit');
-		return exited;
+	await nextProgress();
+	return {
+		nextProgress,
+		retire() {
+			worker.postMessage('exit');
+			return exited;
+		},
 	};
 }
 
 if (isMainThread) {
 	const replacements = Number(process.argv[2] ?? 40);
-	const exits = [];
-	let retireOlder = await startWorker();
+	if (!Number.isInteger(replacements) || replacements < 1)
+		fail(`replacements must be a positive integer, got ${process.argv[2]}`);
+	let older = await startWorker();
 	for (let i = 0; i < replacements; i++) {
-		const retireNewer = await startWorker();
-		exits.push(retireOlder());
-		retireOlder = retireNewer;
+		const newer = await startWorker();
+		const olderExited = older.retire();
+		// The newer worker must call into wasm while the older one is exiting and again once it is gone.
+		await newer.nextProgress();
+		await olderExited;
+		await newer.nextProgress();
+		older = newer;
 	}
-	exits.push(retireOlder());
-	await Promise.all(exits);
+	await older.retire();
 	console.log(`${replacements} worker replacements survived on Node ${process.version}`);
 } else {
-	parentPort.postMessage(callImportInLoop());
-	setInterval(callImportInLoop, 5);
+	const run = () => parentPort.postMessage(callImportInLoop());
+	run();
+	setInterval(run, 5);
 	parentPort.on('message', () => {
 		parentPort.postMessage('exiting');
 		process.exit(0);

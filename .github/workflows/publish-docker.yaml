@@ -143,8 +143,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Not the Dockerfile's default (24): Node 24's pointer-compression build crashes the
-      # process when an http worker is replaced (harper-pro#1347). build-pc's
-      # worker-replacement check keeps any such Node out of a -pc tag.
+      # process when an http worker is replaced (harper-pro#1347).
       PC_NODE_MAJOR: '26'
     outputs:
       node-version: ${{ steps.base.outputs.node-version }}
@@ -250,8 +249,10 @@ jobs:
           REPLACEMENTS: 100
         run: |
           set -euo pipefail
+          container=pc-smoke
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
           docker pull --quiet "$IMAGE"
-          timeout --kill-after=10 120 docker run --rm --init --env NODE_MAJOR --entrypoint node "$IMAGE" -e '
+          timeout --kill-after=10 120 docker run --rm --init --name "$container" --env NODE_MAJOR --entrypoint node "$IMAGE" -e '
             if (process.config.variables.v8_enable_pointer_compression !== 1) {
               console.error("pointer compression NOT enabled"); process.exit(1);
             }
@@ -276,7 +277,8 @@ jobs:
               require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS constructs and pprof profiles");
           '
           # The pc uWS and pprof binaries come from the base; its labels name the pins they were built from.
-          installed=$(docker run --rm --entrypoint node "$IMAGE" -p '
+          container=pc-pins
+          installed=$(timeout --kill-after=10 60 docker run --rm --init --name "$container" --entrypoint node "$IMAGE" -p '
             const modules = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules";
             require("fs").readFileSync(modules + "/uWebSockets.js/source_commit", "utf8").trim() + " " +
               require(modules + "/@datadog/pprof/package.json").version;
@@ -288,13 +290,13 @@ jobs:
             echo "::error::pc base binaries built for uWS ${base_uws:-unlabeled} and pprof ${base_pprof:-unlabeled}; the image installs uWS ${installed_uws} and pprof ${installed_pprof}"; exit 1
           fi
           for run in $(seq 10); do
+            container="pc-worker-check-${run}"
             rc=0
-            out=$(timeout --kill-after=10 300 docker run --rm --init --name "pc-worker-check-${run}" --entrypoint node \
+            out=$(timeout --kill-after=10 300 docker run --rm --init --name "$container" --entrypoint node \
               -v "${GITHUB_WORKSPACE}/build-tools/pc-worker-replacement-check.mjs:/check.mjs:ro" \
               "$IMAGE" /check.mjs "$REPLACEMENTS" 2>&1) || rc=$?
             if [ "$rc" -ne 0 ]; then
               echo "$out"
-              docker rm -f "pc-worker-check-${run}" >/dev/null 2>&1 || true
               echo "::error::worker-replacement check run ${run} exited ${rc} (139 SIGSEGV, 133 SIGTRAP, 124 or 137 timeout)"; exit 1
             fi
             echo "run ${run}: ${out}"
@@ -348,7 +350,6 @@ jobs:
         working-directory: /tmp/digests
         run: |
           set -euo pipefail
-          # Tag exactly the digest each build-pc leg verified: one per architecture, from that leg's artifact.
           refs=()
           for arch in amd64 arm64; do
             shopt -s nullglob
