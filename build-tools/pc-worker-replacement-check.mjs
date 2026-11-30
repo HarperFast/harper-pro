@@ -75,11 +75,10 @@ if (isMainThread) {
 	const replacements = Number(arg);
 	let older = await startWorker();
 	for (let i = 0; i < replacements; i++) {
+		// The newer worker has already called into wasm (its first progress) while the older one is
+		// alive; the defect shows on its next call after the older one is gone.
 		const newer = await startWorker();
-		const olderExited = older.retire();
-		// The newer worker must call into wasm while the older one is exiting and again once it is gone.
-		await newer.nextProgress();
-		await olderExited;
+		await older.retire();
 		await newer.nextProgress();
 		older = newer;
 	}

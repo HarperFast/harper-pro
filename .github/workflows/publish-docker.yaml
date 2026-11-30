@@ -186,9 +186,11 @@ jobs:
           sig=$(build-tools/pc-image-signature.sh "$node_exact" "$uws_commit" "$pprof_version")
           code=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${repo}/tags/sig-${sig}")
           if [ "$code" = "404" ]; then
-            # publish-node-pc-image also retags :<major>, which main's pc builds consume, so it
-            # cannot publish this base without changing main's.
-            echo "::error::no ${repo}:sig-${sig}: no base was built from this branch's pins (Node ${node_exact}, uWS ${uws_commit}, pprof ${pprof_version}). Align the uWS and pprof pins with main, or publish this base without moving :${PC_NODE_MAJOR}."; exit 1
+            # Fails closed by design (harper-pro#1505): no -pc tag moves, the standard images still publish.
+            echo "::error::no ${repo}:sig-${sig}: no base was built from this branch's pins (Node ${node_exact}, uWS ${uws_commit}, pprof ${pprof_version})."
+            echo "::error::If those pins equal main's, :${PC_NODE_MAJOR} moved to Node ${node_exact} and its base is still publishing: re-run once sig-${sig} exists."
+            echo "::error::Otherwise rebuild the base from this branch's pins with publish-node-pc-image, but only once it can skip the :${PC_NODE_MAJOR} and exact-version tags (harper-pro#1505); as it stands it would replace the base main's -pc images use."
+            exit 1
           elif [ "$code" != "200" ]; then
             echo "::error::HTTP ${code} probing ${repo}:sig-${sig}; inconclusive, retry the run"; exit 1
           fi
@@ -240,7 +242,6 @@ jobs:
             RUN_IMAGE=${{ needs.resolve-pc-base.outputs.image }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=harperfast/harper-pro,push-by-digest=true,name-canonical=true,push=true
-      # Keep before "Upload digest": a failure here must leave merge-pc nothing to tag.
       - name: Verify pointer compression, rebuilt uWS and pprof, and worker replacement
         timeout-minutes: 30
         env:
