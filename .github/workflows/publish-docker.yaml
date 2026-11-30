@@ -190,7 +190,7 @@ jobs:
             # Fails closed by design; see harper-pro#1505.
             echo "::error::no ${repo}:sig-${sig}: no base was built from this branch's pins (Node ${node_exact}, uWS ${uws_commit}, pprof ${pprof_version})."
             echo "::error::If those pins equal main's, :${PC_NODE_MAJOR} moved to Node ${node_exact} and its base is still publishing: re-run once sig-${sig} exists."
-            echo "::error::Otherwise rebuild the base from this branch's pins with publish-node-pc-image, but only once it can skip the :${PC_NODE_MAJOR} and exact-version tags (harper-pro#1505); as it stands it would replace the base main's -pc images use."
+            echo "::error::Otherwise set node_exact above to a Node ${PC_NODE_MAJOR} patch that has a base for these pins, or rebuild the base from this branch's pins with publish-node-pc-image once it can skip the :${PC_NODE_MAJOR} and exact-version tags (harper-pro#1505); as it stands it would replace the base main's -pc images use."
             exit 1
           elif [ "$code" != "200" ]; then
             echo "::error::HTTP ${code} probing ${repo}:sig-${sig}; inconclusive, retry the run"; exit 1
@@ -297,7 +297,7 @@ jobs:
           for run in $(seq 10); do
             container="pc-worker-check-${run}"
             rc=0
-            out=$(timeout --kill-after=10 300 docker run --rm --init --name "$container" --entrypoint node \
+            out=$(timeout --kill-after=10 120 docker run --rm --init --name "$container" --entrypoint node \
               -v "${GITHUB_WORKSPACE}/build-tools/pc-worker-replacement-check.mjs:/check.mjs:ro" \
               "$IMAGE" /check.mjs "$REPLACEMENTS" 2>&1) || rc=$?
             if [ "$rc" -ne 0 ]; then
@@ -366,7 +366,7 @@ jobs:
             fi
             digest=$(basename "${files[0]}")
             platform=$(docker buildx imagetools inspect "harperfast/harper-pro@sha256:${digest}" --format '{{json .Image}}' |
-              jq -er 'if has("os") then .os + "/" + .architecture else [keys[] | select(. != "unknown/unknown")] | join(",") end')
+              jq -er 'if has("os") then .os + "/" + .architecture else [keys[] | select(. != "unknown/unknown") | split("/")[0:2] | join("/")] | join(",") end')
             if [ "$platform" != "linux/${arch}" ]; then
               echo "::error::pc digest ${digest} from the ${arch} leg is ${platform}"; exit 1
             fi
