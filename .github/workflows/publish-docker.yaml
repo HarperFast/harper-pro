@@ -167,7 +167,7 @@ jobs:
         # The base's pc uWS and pprof binaries must match the packages this branch installs,
         # and its :<major> tag carries whichever release line published it last. Selecting
         # by build-input signature and pinning the digest gives both arches one base built
-        # from these pins. Inputs are gathered as check-node-pc-image-drift does.
+        # from these pins.
         run: |
           set -euo pipefail
           repo=harperfast/node-pointer-compression
@@ -185,9 +185,15 @@ jobs:
             echo "::error::could not read @datadog/pprof version from package-lock.json"; exit 1
           fi
           sig=$(build-tools/pc-image-signature.sh "$node_exact" "$uws_commit" "$pprof_version")
-          if ! digest=$(docker buildx imagetools inspect "${repo}:sig-${sig}" --format '{{json .Manifest}}' | jq -er .digest); then
-            echo "::error::no ${repo}:sig-${sig} (Node ${node_exact}, uWS ${uws_commit}, pprof ${pprof_version}); publish a base built from this branch's pins first"; exit 1
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/${repo}/tags/sig-${sig}")
+          if [ "$code" = "404" ]; then
+            # publish-node-pc-image also retags :<major>, which main's pc builds consume, so it
+            # cannot publish this base without changing main's.
+            echo "::error::no ${repo}:sig-${sig}: no base was built from this branch's pins (Node ${node_exact}, uWS ${uws_commit}, pprof ${pprof_version}). Align the uWS and pprof pins with main, or publish this base without moving :${PC_NODE_MAJOR}."; exit 1
+          elif [ "$code" != "200" ]; then
+            echo "::error::HTTP ${code} probing ${repo}:sig-${sig}; inconclusive, retry the run"; exit 1
           fi
+          digest=$(docker buildx imagetools inspect "${repo}:sig-${sig}" --format '{{json .Manifest}}' | jq -er .digest)
           echo "base: ${repo}:sig-${sig} = ${digest} (Node ${node_exact}, uWS ${uws_commit}, pprof ${pprof_version})"
           {
             echo "image=${repo}@${digest}"
@@ -228,17 +234,16 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
-          # -trixie: the runtime requires Debian trixie's glibc (see Dockerfile). The build
-          # stage compiles native addons for its Node major, which the pc base has to match.
+          # -trixie: the runtime requires Debian trixie's glibc (see Dockerfile).
           build-args: |
             NODE_BUILD_VERSION=${{ needs.resolve-pc-base.outputs.node-version }}-trixie
             NODE_VERSION=${{ needs.resolve-pc-base.outputs.node-version }}-trixie
             RUN_IMAGE=${{ needs.resolve-pc-base.outputs.image }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=harperfast/harper-pro,push-by-digest=true,name-canonical=true,push=true
-      # Runs on this leg's own architecture against the pushed digest, before the digest
-      # reaches merge-pc: a failure here publishes no -pc tag.
-      - name: Verify pointer compression, rebuilt uWS and worker replacement
+      # A failure here publishes no -pc tag: the digest is never uploaded for merge-pc.
+      - name: Verify pointer compression, rebuilt uWS and pprof, and worker replacement
+        timeout-minutes: 30
         env:
           IMAGE: harperfast/harper-pro@${{ steps.build.outputs.digest }}
           NODE_MAJOR: ${{ needs.resolve-pc-base.outputs.node-version }}
@@ -246,20 +251,29 @@ jobs:
         run: |
           set -euo pipefail
           docker pull --quiet "$IMAGE"
-          docker run --rm --env NODE_MAJOR --entrypoint node "$IMAGE" -e '
+          timeout 120 docker run --rm --env NODE_MAJOR --entrypoint node "$IMAGE" -e '
             if (process.config.variables.v8_enable_pointer_compression !== 1) {
               console.error("pointer compression NOT enabled"); process.exit(1);
             }
             if (process.versions.node.split(".")[0] !== process.env.NODE_MAJOR) {
-              console.error(`Node ${process.version}, expected major ${process.env.NODE_MAJOR}`); process.exit(1);
+              console.error("Node " + process.version + ", expected major " + process.env.NODE_MAJOR); process.exit(1);
             }
             const uws = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/uWebSockets.js";
             if (!require("fs").existsSync(uws + "/.pointer-compression-build")) {
               console.error("uWS pointer-compression marker missing"); process.exit(1);
             }
             const app = require(uws).App();
+            const pprof = "/home/harperdb/.npm-global/lib/node_modules/@harperfast/harper-pro/node_modules/@datadog/pprof";
+            if (!require("fs").existsSync(pprof + "/.pointer-compression-build")) {
+              console.error("pprof pointer-compression marker missing"); process.exit(1);
+            }
+            const { time } = require(pprof);
+            time.start({ intervalMicros: 1000 });
+            const until = Date.now() + 200;
+            while (Date.now() < until);
+            time.stop();
             console.log("Node", process.version, "with pointer compression, heap limit:",
-              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS loads and constructs");
+              require("v8").getHeapStatistics().heap_size_limit / 1048576, "MB; rebuilt uWS constructs and pprof profiles");
           '
           for run in $(seq 10); do
             rc=0
@@ -269,7 +283,7 @@ jobs:
             if [ "$rc" -ne 0 ]; then
               echo "$out"
               docker rm -f "pc-worker-check-${run}" >/dev/null 2>&1 || true
-              echo "::error::worker-replacement check run ${run} exited ${rc} (139 SIGSEGV, 133 SIGTRAP, 124 timeout)"; exit 1
+              echo "::error::worker-replacement check run ${run} exited ${rc} (139 SIGSEGV, 133 SIGTRAP, 124 or 137 timeout)"; exit 1
             fi
             echo "run ${run}: ${out}"
             if ! grep -q "^${REPLACEMENTS} worker replacements survived" <<<"$out"; then
@@ -322,10 +336,11 @@ jobs:
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
-          # One verified digest per build-pc leg; anything else matching digest-pc-* must not be tagged.
-          count=$(find . -maxdepth 1 -type f | wc -l)
-          if [ "$count" -ne 2 ]; then
-            echo "::error::expected 2 pc digests (amd64, arm64), found ${count}"; exit 1
+          platforms=$(for digest in *; do
+            docker buildx imagetools inspect "harperfast/harper-pro@sha256:${digest}" --format '{{json .Image}}' | jq -r '.os + "/" + .architecture'
+          done | sort | paste -sd ' ')
+          if [ "$platforms" != "linux/amd64 linux/arm64" ]; then
+            echo "::error::expected one verified pc digest per platform (linux/amd64 linux/arm64), got: ${platforms}"; exit 1
           fi
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf 'harperfast/harper-pro@sha256:%s ' *)

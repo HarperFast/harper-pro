@@ -2,13 +2,14 @@
 /**
  * Worker-replacement check for pointer-compression Node builds (harper-pro#1347).
  *
- * Node 24's pointer-compression build (V8 13.6) can crash the whole process when a worker whose
- * WebAssembly calls a JS import is running while the worker it replaced exits: the new worker
- * calls through a freed or unmapped V8 dispatch-table entry (SIGSEGV or SIGTRAP). Harper hits it
- * on every http worker restart once an application's .ts files are stripped by amaro, which is
+ * Node 24's pointer-compression build (V8 13.6) can crash the whole process when a worker exits
+ * while a newer worker whose WebAssembly calls a JS import is running: the newer worker calls
+ * through a freed or unmapped V8 dispatch-table entry (SIGSEGV or SIGTRAP). Harper can hit it on
+ * an http worker restart once an application's .ts files are stripped by amaro, which is
  * WebAssembly. Plain JavaScript on purpose, so the only WebAssembly loaded is the probe below.
  *
- * Exits 0 only when every replacement survives.
+ * Exits 0 only when every worker started, then exited cleanly when asked; any worker error,
+ * unrequested or non-zero exit, or process crash fails it.
  *
  * Usage: node pc-worker-replacement-check.mjs [replacements=40]
  */
@@ -38,20 +39,43 @@ function callImportInLoop() {
 	return total;
 }
 
+function fail(message) {
+	console.error(message);
+	process.exit(1);
+}
+
+/** Starts a worker, resolves once its first wasm workload has run, to a function that retires it. */
+async function startWorker() {
+	const worker = new Worker(new URL(import.meta.url));
+	const id = worker.threadId;
+	let retiring = false;
+	const exited = new Promise((resolve) => {
+		worker.on('exit', (code) => {
+			if (!retiring) fail(`worker ${id} exited with code ${code} before it was retired`);
+			if (code !== 0) fail(`worker ${id} exited with code ${code}`);
+			resolve();
+		});
+	});
+	worker.on('error', (error) => fail(`worker ${id} failed: ${error?.stack ?? error}`));
+	await new Promise((resolve) => worker.once('message', resolve));
+	return () => {
+		retiring = true;
+		worker.postMessage('exit');
+		return exited;
+	};
+}
+
 if (isMainThread) {
 	const replacements = Number(process.argv[2] ?? 40);
-	let previous;
+	const exits = [];
+	let retireOlder = await startWorker();
 	for (let i = 0; i < replacements; i++) {
-		const worker = new Worker(new URL(import.meta.url));
-		await new Promise((resolve, reject) => {
-			worker.once('message', resolve);
-			worker.once('error', reject);
-		});
-		// The outgoing worker exits on its own while its replacement keeps calling into wasm, as an http worker does on restart.
-		previous?.postMessage('exit');
-		previous = worker;
+		const retireNewer = await startWorker();
+		exits.push(retireOlder());
+		retireOlder = retireNewer;
 	}
-	previous?.postMessage('exit');
+	exits.push(retireOlder());
+	await Promise.all(exits);
 	console.log(`${replacements} worker replacements survived on Node ${process.version}`);
 } else {
 	parentPort.postMessage(callImportInLoop());

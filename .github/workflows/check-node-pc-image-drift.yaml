@@ -28,8 +28,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Node majors the pc variant targets — keep in sync with the pc legs in
-        # publish-docker.yaml.
+        # Schedules run main's copy of this workflow, so this list matters only when it is
+        # dispatched from v5.3. It does not follow publish-docker.yaml's pc legs: those build
+        # on Node 26 from the base resolve-pc-base selects by this branch's pins, and
+        # publishing a Node 26 base from here would also move the :26 tag main uses.
         node-major: ['24']
     env:
       IMAGE: harperfast/node-pointer-compression
