@@ -361,7 +361,7 @@ jobs:
             fi
             digest=$(basename "${files[0]}")
             platform=$(docker buildx imagetools inspect "harperfast/harper-pro@sha256:${digest}" --format '{{json .Image}}' |
-              jq -er 'if has("os") then .os + "/" + .architecture else keys | join(",") end')
+              jq -er 'if has("os") then .os + "/" + .architecture else [keys[] | select(. != "unknown/unknown")] | join(",") end')
             if [ "$platform" != "linux/${arch}" ]; then
               echo "::error::pc digest ${digest} from the ${arch} leg is ${platform}"; exit 1
             fi

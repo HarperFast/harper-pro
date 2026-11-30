@@ -70,9 +70,9 @@ async function startWorker() {
 }
 
 if (isMainThread) {
-	const replacements = Number(process.argv[2] ?? 40);
-	if (!Number.isInteger(replacements) || replacements < 1)
-		fail(`replacements must be a positive integer, got ${process.argv[2]}`);
+	const arg = process.argv[2] ?? '40';
+	if (!/^[1-9]\d*$/.test(arg)) fail(`replacements must be a positive integer, got ${arg}`);
+	const replacements = Number(arg);
 	let older = await startWorker();
 	for (let i = 0; i < replacements; i++) {
 		const newer = await startWorker();
