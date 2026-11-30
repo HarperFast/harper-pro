@@ -63,7 +63,6 @@ async function startWorker() {
 	await new Promise((resolve) => (ready = resolve));
 	ready = undefined;
 	return {
-		/** Resolves once the worker has called into wasm after this request. */
 		run() {
 			const done = new Promise((resolve) => (ran = resolve));
 			worker.postMessage('run');
