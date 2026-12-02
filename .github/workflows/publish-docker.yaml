@@ -21,8 +21,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Decides as publish-npm.yaml decides npm's `latest`. npm is read once per attempt, before the builds finish, so
-  # a release published meanwhile can still be overtaken.
+  # npm is read once per attempt, before the builds finish, so a release published meanwhile can still be overtaken.
   floating-tags:
     runs-on: ubuntu-latest
     permissions: {}
@@ -633,8 +632,8 @@ jobs:
   send-slack-message-on-failure:
     # Alert if any standard or pc leg that ran failed. A failed build skips its merge
     # (result 'skipped', not 'failure'), so check the build jobs too or a build-stage
-    # failure would be swallowed; a failed floating-tags skips both merges the same way.
-    # pc failure no longer blocks the standard image, but we still surface it.
+    # failure would be swallowed. pc failure no longer blocks the standard image, but
+    # we still surface it.
     if: ${{ !cancelled() && (needs.build.result == 'failure' || needs.merge.result == 'failure' || needs.build-pc.result == 'failure' || needs.merge-pc.result == 'failure' || (needs.floating-tags.result == 'failure' && needs.build.result == 'success')) }}
     needs: [floating-tags, build, merge, build-pc, merge-pc]
     runs-on: ubuntu-latest
