@@ -29,9 +29,8 @@ jobs:
     permissions: {}
     timeout-minutes: 5
     outputs:
-      # Empty unless this release may move them. A merge job re-run on its own keeps this output from the attempt
-      # that ran this job, whose npm read a newer release may have overtaken since; re-running this job re-runs the
-      # merge jobs after it.
+      # A merge job re-run on its own keeps this from the earlier attempt, whose npm read may be stale by then;
+      # re-running this job re-runs the merge jobs after it.
       newest-in-attempt: ${{ steps.decide.outputs.newest == 'true' && github.run_attempt || '' }}
     steps:
       - name: Decide whether this release moves the floating tags
@@ -52,11 +51,10 @@ jobs:
           version=${tag%%+*}
           newest=false
           current=''
-          # As in publish-npm.yaml: only a stable release can take `latest`, build metadata is not part of the
-          # version, a package without `latest` gives it to this release (npm then prints nothing, not an empty
-          # map), and equal counts as newest, since that workflow runs in parallel and may already have moved
-          # `latest` here. The semver CLI drops an argument it cannot parse instead of failing, so every version
-          # must come back.
+          # npm prints nothing, not an empty map, for a package with no `latest`, and publish-npm.yaml then gives
+          # `latest` to this release. Equal counts as newest: that workflow runs in parallel and may already have
+          # moved `latest` here. The semver CLI drops an argument it cannot parse instead of failing, so every
+          # version must come back.
           if [[ "$tag" =~ ^${stable}(\+${identifiers})?$ ]]; then
             if distTags=$(timeout 60 npm view "$PACKAGE_NAME" dist-tags --json) &&
               current=$(jq -ers '(.[0] // {}) | if type == "object" then .latest // "" | strings else error end' <<<"$distTags") &&
