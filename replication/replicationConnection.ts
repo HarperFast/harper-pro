@@ -7557,11 +7557,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const stopShardingRecoveryWatch = onShardingRecoveryChange((database) => {
 		if (database !== databaseName || wsClosed) return;
 		shardingRecoveryOwed = true;
-		const outbound = options.connection?.nodeSubscriptions;
-		// an emptied outbound list is a leg waiting for its own terminal close, whatever it streamed before
 		if (
 			residencyIdentityBound &&
-			(outbound ? outbound.length > 0 : activeNodeSubscriptions?.length > 0 || receivingStream)
+			(options.connection?.nodeSubscriptions?.length > 0 || activeNodeSubscriptions?.length > 0 || receivingStream)
 		)
 			refreshOwedShardingRecovery();
 	});
@@ -9950,12 +9948,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 								refreshOwedShardingRecovery();
 								return;
 							}
-							const localName = getThisNodeName();
-							const requested = Math.max(
-								requestedOriginCursors?.[localName] ?? 0,
-								...nodeSubscriptions.filter((node) => node.name === localName).map((node) => node.startTime ?? 0)
-							);
 							try {
+								const localName = getThisNodeName();
+								const requested = Math.max(
+									requestedOriginCursors?.[localName] ?? 0,
+									...nodeSubscriptions.filter((node) => node.name === localName).map((node) => node.startTime ?? 0)
+								);
 								await noteShardingResumeBound(databaseName, requested, remoteNodeName);
 							} catch (error) {
 								endSubscriptionSetup();
