@@ -21,10 +21,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Whether this release may move the floating tags the merge jobs write (`latest`, `latest-pc` and every
-  # `{{major}}` form): only when it is at least as new as npm's `latest`, the rule publish-npm.yaml applies to that
-  # dist-tag. npm is read once per attempt, before the builds finish, so a release published meanwhile can still
-  # be overtaken.
+  # The merge jobs move the floating tags only when this release is at least as new as npm's `latest`, the rule
+  # publish-npm.yaml applies to that dist-tag. npm is read once per attempt, before the builds finish, so a release
+  # published meanwhile can still be overtaken.
   floating-tags:
     runs-on: ubuntu-latest
     permissions: {}
@@ -43,6 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           stable='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          identifiers='[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*'
           # metadata-action derives its semver tags from this ref, not from the release payload.
           tag=''
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
@@ -52,32 +52,26 @@ jobs:
           version=${tag%%+*}
           newest=false
           current=''
-          unreadable() {
-            echo "::warning::Could not compare $version with npm $PACKAGE_NAME latest ('$current'), so no floating tag moves. If $version is the newest stable release, re-run the floating-tags job within a day, while the build digests are kept: GitHub re-runs the merge jobs after it."
-          }
           # As in publish-npm.yaml: only a stable release can take `latest`, build metadata is not part of the
-          # version, a missing `latest` goes to this release, and equal counts as newest, since that workflow runs
-          # in parallel and may already have moved `latest` here. The semver CLI drops an argument it cannot
-          # parse instead of failing, so both versions must come back.
-          if [[ "$tag" =~ ^${stable}(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+          # version, a package without `latest` gives it to this release (npm then prints nothing, not an empty
+          # map), and equal counts as newest, since that workflow runs in parallel and may already have moved
+          # `latest` here. The semver CLI drops an argument it cannot parse instead of failing, so every version
+          # must come back.
+          if [[ "$tag" =~ ^${stable}(\+${identifiers})?$ ]]; then
             if distTags=$(timeout 60 npm view "$PACKAGE_NAME" dist-tags --json) &&
-              current=$(jq -er 'if type == "object" then .latest // "" | strings else error end' <<<"$distTags"); then
-              if [[ -z "$current" ]]; then
+              current=$(jq -ers '(.[0] // {}) | if type == "object" then .latest // "" | strings else error end' <<<"$distTags") &&
+              [[ -z "$current" || "$current" =~ ^${stable}(-${identifiers})?$ ]] &&
+              versions=("$version" ${current:+"$current"}) &&
+              sorted=$(timeout 120 npx --yes semver@7.8.5 "${versions[@]}") &&
+              [[ $(wc -l <<<"$sorted") -eq ${#versions[@]} ]]; then
+              if [[ $(tail -1 <<<"$sorted") == "$version" ]]; then
                 newest=true
-              elif [[ "$current" =~ ^${stable}$ ]] &&
-                sorted=$(timeout 120 npx --yes semver@7.8.5 "$version" "$current") &&
-                [[ $(wc -l <<<"$sorted") -eq 2 ]]; then
-                if [[ $(tail -1 <<<"$sorted") == "$version" ]]; then
-                  newest=true
-                fi
-              else
-                unreadable
               fi
             else
-              unreadable
+              echo "::warning::Could not compare $version with npm $PACKAGE_NAME latest ('$current'), so no floating tag moves. If $version is the newest stable release, re-run the floating-tags job within a day, while the build digests are kept: GitHub re-runs the merge jobs after it."
             fi
           fi
-          echo "${tag:-$GITHUB_REF} moves the floating tags: $newest (npm latest: ${current:-none read})"
+          echo "${tag:-$GITHUB_REF} moves the floating tags: $newest (npm latest: ${current:-none})"
           echo "newest=$newest" >> "$GITHUB_OUTPUT"
 
   build:
