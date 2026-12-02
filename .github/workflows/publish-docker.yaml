@@ -711,8 +711,8 @@ jobs:
             }
 
   send-slack-message-gpu-on-failure:
-    if: failure() && !cancelled()
-    needs: [merge-gpu]
+    if: ${{ !cancelled() && (needs.build-gpu.result == 'failure' || needs.merge-gpu.result == 'failure' || (needs.floating-tags.result == 'failure' && needs.build-gpu.result == 'success')) }}
+    needs: [floating-tags, build-gpu, merge-gpu]
     runs-on: ubuntu-latest
     steps:
       - uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
