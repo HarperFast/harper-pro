@@ -105,28 +105,39 @@ suite('A non-owner retrieval socket across a sharding-completeness change', { ti
 	});
 
 	after(async () => {
-		if (holdDirectory) await writeFile(join(holdDirectory, 'release'), '');
-		await stopAndTeardownNodes(contexts.map((context) => context.harper));
+		try {
+			if (holdDirectory) await writeFile(join(holdDirectory, 'release'), '');
+		} finally {
+			await stopAndTeardownNodes(contexts.map((context) => context.harper));
+		}
 	});
 
 	test("the reader's own completeness change leaves its HTTP worker's retrieval socket open", async () => {
-		let id;
-		for (let i = 0; !id; i++) {
-			const { data: owners } = await request(owner(), `Owners/plain-${i}`);
-			if (owners?.length === 1 && owners[0] === owner().hostname) id = `plain-${i}`;
-			else assert.ok(i < 64, `no id the owner alone holds: ${JSON.stringify(owners)}`);
+		// two keys only the owner holds: each read below is a cold fetch from the owner
+		const ids = [];
+		for (let i = 0; ids.length < 2; i++) {
+			assert.ok(i < 64, 'no two keys the owner alone holds');
+			const owners = await waitForCondition(
+				async (signal) => {
+					const { status, data } = await request(owner(), `Owners/plain-${i}`, { signal });
+					return status === 200 && Array.isArray(data) && data;
+				},
+				{ description: "the owner's shard map" }
+			);
+			if (owners.length === 1 && owners[0] === owner().hostname) ids.push(`plain-${i}`);
 		}
+		for (const id of ids)
+			await waitForCondition(
+				async (signal) => {
+					const { status } = await request(owner(), `Plain/${id}`, { method: 'PUT', body: { id, body: id }, signal });
+					return status >= 200 && status < 300;
+				},
+				{ description: 'the owner to accept the write' }
+			);
 		await waitForCondition(
 			async (signal) => {
-				const { status } = await request(owner(), `Plain/${id}`, { method: 'PUT', body: { id, body: id }, signal });
-				return status >= 200 && status < 300;
-			},
-			{ description: 'the owner to accept the write' }
-		);
-		await waitForCondition(
-			async (signal) => {
-				const { status, data } = await request(reader(), `PublicPlain/${id}`, { anonymous: true, signal });
-				return status === 200 && data.body === id;
+				const { status, data } = await request(reader(), `PublicPlain/${ids[0]}`, { anonymous: true, signal });
+				return status === 200 && data.body === ids[0];
 			},
 			{ description: 'the reader to fetch the row from the owner' }
 		);
@@ -136,11 +147,16 @@ suite('A non-owner retrieval socket across a sharding-completeness change', { ti
 		assert.notEqual(await shardingState(reader()), 'available', 'the reader finished its change while held');
 
 		await writeFile(join(holdDirectory, 'release'), '');
-		await waitForCondition(async (signal) => (await shardingState(reader(), signal)) === 'available', {
-			description: 'the reader to complete its copy of data',
-		});
-		const response = await request(reader(), `PublicPlain/${id}`, { anonymous: true });
+		await waitForCondition(
+			async () =>
+				/\[main\/0\] \[warn\]: \[test\] sent the held sharding baseline broadcast for db "data"/.test(
+					await readLog(reader())
+				),
+			{ description: "the reader's completeness change to reach its threads" }
+		);
+		const response = await request(reader(), `PublicPlain/${ids[1]}`, { anonymous: true });
 		assert.equal(response.status, 200, JSON.stringify(response));
+		assert.equal(response.data.body, ids[1]);
 		// asserting a non-event: give the HTTP worker time to act on the change if it were going to
 		await delay(1000);
 		const log = await readLog(reader());

@@ -873,15 +873,18 @@ async function coordinate(current: View): Promise<void> {
 /** Test-only: parks a database's baseline broadcast until `<dir>/release` exists, so a test can open sockets first. */
 const BROADCAST_HOLD_DIRECTORY = process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DIR;
 async function broadcastBaselineChange(database: string): Promise<void> {
-	if (BROADCAST_HOLD_DIRECTORY && database === process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DB) {
-		const release = join(BROADCAST_HOLD_DIRECTORY, 'release');
-		if (!existsSync(release)) {
-			writeFileSync(join(BROADCAST_HOLD_DIRECTORY, 'held'), String(Date.now()));
-			logger.warn?.(`[test] holding the sharding baseline broadcast for db "${database}" until ${release} exists`);
-			while (!existsSync(release)) await delay(50);
-		}
+	const release =
+		BROADCAST_HOLD_DIRECTORY && database === process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DB
+			? join(BROADCAST_HOLD_DIRECTORY, 'release')
+			: undefined;
+	const held = release !== undefined && !existsSync(release);
+	if (held) {
+		writeFileSync(join(BROADCAST_HOLD_DIRECTORY, 'held'), String(Date.now()));
+		logger.warn?.(`[test] holding the sharding baseline broadcast for db "${database}" until ${release} exists`);
+		while (!existsSync(release)) await delay(50);
 	}
 	await broadcast({ type: 'sharding-baseline-changed', database }, true);
+	if (held) logger.warn?.(`[test] sent the held sharding baseline broadcast for db "${database}"`);
 }
 
 async function publishLocalBaseline(database: string): Promise<void> {

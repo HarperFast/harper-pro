@@ -172,7 +172,7 @@ describe('closing replication sockets on a sharding-completeness change', functi
 	});
 
 	it('closes an inbound socket whose subscription setup is underway at the change', async () => {
-		// every interleaving from before the handler starts to after the stream is installed
+		// from before the handler starts to after the stream is installed
 		for (let turns = 0; turns < 40; turns++) {
 			const { socket } = await connect();
 			socket.emit('message', subscriptionRequest());
@@ -198,6 +198,15 @@ describe('closing replication sockets on a sharding-completeness change', functi
 			await until(() => socket.closes.length, 'the close');
 			assert.deepEqual(socket.closes, [REFRESH]);
 		});
+
+	it('closes a socket that started receiving a stream without subscribing, at the change', async () => {
+		const { socket } = await connect(outbound(false));
+		socket.emit('message', encode([COPY_START, Date.now(), 0, 0, {}]));
+		await processed(socket);
+		assert.deepEqual(socket.closes, [], 'the copy starts');
+		notifyShardingRecoveryChange(DATABASE);
+		assert.deepEqual(socket.closes, [REFRESH]);
+	});
 
 	it('ignores a change to another database', async () => {
 		const { socket } = await connect(outbound(true));
