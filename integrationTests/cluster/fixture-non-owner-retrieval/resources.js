@@ -19,3 +19,10 @@ export class HeldRows extends Resource {
 		return Array.from(table.primaryStore.getRange({ start: true }), (entry) => ({ id: entry.key }));
 	}
 }
+
+// The nodes this node's shard map names for an id
+export class Owners extends Resource {
+	get(target) {
+		return tables.Plain.getRecordResidency({ key: target.id });
+	}
+}
