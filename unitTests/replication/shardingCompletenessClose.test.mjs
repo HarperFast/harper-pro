@@ -156,10 +156,13 @@ describe('closing replication sockets on a sharding-completeness change', functi
 		assert.deepEqual(socket.closes, [REFRESH]);
 	});
 
-	it('keeps an outbound socket whose subscriptions were emptied', async () => {
+	it('keeps an outbound socket whose subscriptions were emptied, even after it streamed', async () => {
 		const connection = outbound(false);
 		connection.nodeSubscriptions = [];
 		const { socket } = await connect(connection);
+		socket.emit('message', encode([COPY_START, Date.now(), 0, 0, {}]));
+		await processed(socket);
+		assert.deepEqual(socket.closes, [], 'the copy starts');
 		notifyShardingRecoveryChange(DATABASE);
 		assert.deepEqual(socket.closes, []);
 	});

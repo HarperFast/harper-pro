@@ -7557,9 +7557,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	const stopShardingRecoveryWatch = onShardingRecoveryChange((database) => {
 		if (database !== databaseName || wsClosed) return;
 		shardingRecoveryOwed = true;
+		const outbound = options.connection?.nodeSubscriptions;
+		// an emptied outbound list is a leg waiting for its own terminal close, whatever it streamed before
 		if (
 			residencyIdentityBound &&
-			(options.connection?.nodeSubscriptions?.length > 0 || activeNodeSubscriptions?.length > 0 || receivingStream)
+			(outbound ? outbound.length > 0 : activeNodeSubscriptions?.length > 0 || receivingStream)
 		)
 			refreshOwedShardingRecovery();
 	});
@@ -9956,9 +9958,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							try {
 								await noteShardingResumeBound(databaseName, requested, remoteNodeName);
 							} catch (error) {
+								endSubscriptionSetup();
 								if (!(error instanceof ResidencyPlacementError) || error.statusCode !== 503) throw error;
 								logger.debug?.(connectionId, error.message);
-								endSubscriptionSetup();
 								wsClosed = true;
 								close(1011, 'Sharding subscription is waiting for local origin certification');
 								return;
@@ -9981,7 +9983,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						updateSendingSubscription = undefined;
 						if (nodeSubscriptions.length === 0)
 							// this means we are unsubscribing
-							return;
+							return endSubscriptionSetup();
 						const firstNode = nodeSubscriptions[0];
 						// Tables excluded from outgoing replication to this peer+database. Prefer this node's
 						// config-route sendsTo (the `sendRoute` resolved above), falling back to the peer's hdb_nodes
@@ -11769,8 +11771,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			if (!residencyIdentityBound && databaseDeclaresResidency())
 				throw new Error('Sharding requires a configured peer identity');
 			if (!(await whenSubscriptionResolved())) return;
-			if (connectionSuperseded() || (shardingRecoveryOwed && refreshOwedShardingRecovery())) return;
-			if (!receivingStream) receivingStream = true;
+			if (connectionSuperseded()) return;
+			if (!receivingStream) {
+				if (refreshOwedShardingRecovery()) return;
+				receivingStream = true;
+			}
 			refreshShardingAdmission();
 			// The origin's log key for every record in this body, read once. It is what the apply
 			// transaction commits under, so the destination's log for this origin keeps the origin's clock

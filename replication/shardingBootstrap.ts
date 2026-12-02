@@ -873,7 +873,7 @@ async function coordinate(current: View): Promise<void> {
 /** Test-only: parks a database's baseline broadcast until `<dir>/release` exists, so a test can open sockets first. */
 const BROADCAST_HOLD_DIRECTORY = process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DIR;
 const holdsBroadcastForTest = (database: string) =>
-	BROADCAST_HOLD_DIRECTORY !== undefined && database === process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DB;
+	!!BROADCAST_HOLD_DIRECTORY && database === process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DB;
 let bootstrapStopping = false;
 async function broadcastBaselineChange(database: string): Promise<void> {
 	const release = holdsBroadcastForTest(database) ? join(BROADCAST_HOLD_DIRECTORY!, 'release') : undefined;
@@ -881,10 +881,8 @@ async function broadcastBaselineChange(database: string): Promise<void> {
 		try {
 			writeFileSync(join(BROADCAST_HOLD_DIRECTORY!, 'held'), String(Date.now()));
 			logger.warn?.(`[test] holding the sharding baseline broadcast for db "${database}" until ${release} exists`);
-			while (!existsSync(release)) {
-				if (bootstrapStopping) return;
-				await delay(50);
-			}
+			while (!existsSync(release) && !bootstrapStopping) await delay(50);
+			if (bootstrapStopping) return;
 		} catch (error) {
 			logger.warn?.(`[test] could not hold the sharding baseline broadcast for db "${database}"`, error);
 		}
