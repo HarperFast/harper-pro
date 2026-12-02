@@ -21,16 +21,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The merge jobs move the floating tags only when this release is at least as new as npm's `latest`, the rule
-  # publish-npm.yaml applies to that dist-tag. npm is read once per attempt, before the builds finish, so a release
-  # published meanwhile can still be overtaken.
+  # Decides as publish-npm.yaml decides npm's `latest`. npm is read once per attempt, before the builds finish, so
+  # a release published meanwhile can still be overtaken.
   floating-tags:
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 5
     outputs:
-      # A merge job re-run on its own keeps this from the earlier attempt, whose npm read may be stale by then;
-      # re-running this job re-runs the merge jobs after it.
+      # A merge job re-run on its own keeps this from the earlier attempt, whose npm read may be stale by then.
       newest-in-attempt: ${{ steps.decide.outputs.newest == 'true' && github.run_attempt || '' }}
     steps:
       - name: Decide whether this release moves the floating tags
@@ -395,7 +393,6 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: harperfast/harper-pro-gpu
-          # Without the leg check every leg would write `latest`, and the last to finish would win.
           flavor: latest=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt && matrix.node-version == steps.default.outputs.node-version }}
           tags: |
             type=semver,pattern={{version}},suffix=-node${{ matrix.node-version }}
