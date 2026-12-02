@@ -7560,7 +7560,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		shardingRecoveryOwed = true;
 		if (
 			residencyIdentityBound &&
-			(options.connection?.nodeSubscriptions !== undefined || activeNodeSubscriptions !== undefined || receivingStream)
+			(options.connection?.nodeSubscriptions !== undefined || activeNodeSubscriptions?.length > 0 || receivingStream)
 		)
 			refreshOwedShardingRecovery();
 	});

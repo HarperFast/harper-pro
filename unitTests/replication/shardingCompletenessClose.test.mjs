@@ -171,6 +171,19 @@ describe('closing replication sockets on a sharding-completeness change', functi
 		assert.ok(!socket.sent.some((frame) => frame[0] === SUBSCRIPTION_REQUEST), 'subscribed with the stale handshake');
 	});
 
+	it('keeps an inbound socket whose peer unsubscribed, until it subscribes again', async () => {
+		const { socket } = await connect();
+		socket.emit('message', subscriptionRequest());
+		await until(() => socket.sent.some((frame) => frame[0] === COPY_COMPLETE), 'the base copy');
+		socket.emit('message', encode([SUBSCRIPTION_REQUEST, [], []]));
+		await processed(socket);
+		notifyShardingRecoveryChange(DATABASE);
+		assert.deepEqual(socket.closes, []);
+		socket.emit('message', subscriptionRequest());
+		await until(() => socket.closes.length, 'the close');
+		assert.deepEqual(socket.closes, [REFRESH]);
+	});
+
 	it('closes an inbound socket whose subscription setup is underway at the change', async () => {
 		// from before the handler starts to after the stream is installed
 		for (let turns = 0; turns < 40; turns++) {
