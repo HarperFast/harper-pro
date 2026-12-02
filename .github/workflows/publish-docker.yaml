@@ -22,15 +22,18 @@ concurrency:
 
 jobs:
   # Whether this release may move the floating tags the merge jobs write (`latest`, `latest-pc` and every
-  # `{{major}}` form): only when it is at least as new as npm's `latest`, the rule publish-npm.yaml applies to
-  # that dist-tag. npm is read once, at the start of the run, so a newer release published while this run builds
-  # can still be overtaken; a re-run of a merge job alone reuses this answer.
+  # `{{major}}` form): only when it is at least as new as npm's `latest`, the rule publish-npm.yaml applies to that
+  # dist-tag. npm is read once per attempt, before the builds finish, so a release published meanwhile can still
+  # be overtaken.
   floating-tags:
     runs-on: ubuntu-latest
     permissions: {}
     timeout-minutes: 5
     outputs:
-      newest: ${{ steps.decide.outputs.newest }}
+      # Empty unless this release may move them. A merge job re-run on its own keeps this output from the attempt
+      # that ran this job, whose npm read a newer release may have overtaken since; re-running this job re-runs the
+      # merge jobs after it.
+      newest-in-attempt: ${{ steps.decide.outputs.newest == 'true' && github.run_attempt || '' }}
     steps:
       - name: Decide whether this release moves the floating tags
         id: decide
@@ -39,32 +42,42 @@ jobs:
           NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
         run: |
           set -euo pipefail
-          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          # metadata-action derives its semver tags from this ref.
-          version=''
+          stable='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          # metadata-action derives its semver tags from this ref, not from the release payload.
+          tag=''
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            version=${GITHUB_REF#refs/tags/}
-            version=${version#v}
+            tag=${GITHUB_REF#refs/tags/}
+            tag=${tag#v}
           fi
+          version=${tag%%+*}
           newest=false
           current=''
-          if [[ "$version" =~ $stable ]]; then
-            # Equal counts as newest: publish-npm.yaml runs in parallel off the same release and may already
-            # have moved `latest` here. The semver CLI drops an argument it cannot parse instead of failing,
-            # so both versions must come back.
+          unreadable() {
+            echo "::warning::Could not compare $version with npm $PACKAGE_NAME latest ('$current'), so no floating tag moves. If $version is the newest stable release, re-run the floating-tags job within a day, while the build digests are kept: GitHub re-runs the merge jobs after it."
+          }
+          # As in publish-npm.yaml: only a stable release can take `latest`, build metadata is not part of the
+          # version, a missing `latest` goes to this release, and equal counts as newest, since that workflow runs
+          # in parallel and may already have moved `latest` here. The semver CLI drops an argument it cannot
+          # parse instead of failing, so both versions must come back.
+          if [[ "$tag" =~ ^${stable}(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             if distTags=$(timeout 60 npm view "$PACKAGE_NAME" dist-tags --json) &&
-              current=$(jq -er '.latest | strings' <<<"$distTags") &&
-              [[ "$current" =~ $stable ]] &&
-              sorted=$(timeout 120 npx --yes semver@7.8.5 "$version" "$current") &&
-              [[ $(wc -l <<<"$sorted") -eq 2 ]]; then
-              if [[ $(tail -1 <<<"$sorted") == "$version" ]]; then
+              current=$(jq -er 'if type == "object" then .latest // "" | strings else error end' <<<"$distTags"); then
+              if [[ -z "$current" ]]; then
                 newest=true
+              elif [[ "$current" =~ ^${stable}$ ]] &&
+                sorted=$(timeout 120 npx --yes semver@7.8.5 "$version" "$current") &&
+                [[ $(wc -l <<<"$sorted") -eq 2 ]]; then
+                if [[ $(tail -1 <<<"$sorted") == "$version" ]]; then
+                  newest=true
+                fi
+              else
+                unreadable
               fi
             else
-              echo "::warning::Could not compare $version with npm $PACKAGE_NAME latest ('$current'), so no floating tag moves. If $version is the newest stable release, re-run the floating-tags job within a day, while the build digests are kept: GitHub re-runs the merge jobs after it."
+              unreadable
             fi
           fi
-          echo "${version:-$GITHUB_REF} moves the floating tags: $newest (npm latest: ${current:-not read})"
+          echo "${tag:-$GITHUB_REF} moves the floating tags: $newest (npm latest: ${current:-none read})"
           echo "newest=$newest" >> "$GITHUB_OUTPUT"
 
   build:
@@ -156,17 +169,16 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: harperfast/harper-pro
-          # Only the leg that writes the unsuffixed major writes `latest`; otherwise every leg would add it, and the
-          # last to finish would win.
-          flavor: latest=${{ needs.floating-tags.outputs.newest == 'true' && matrix.node-version == steps.default.outputs.node-version }}
+          # Without the leg check every leg would write `latest`, and the last to finish would win.
+          flavor: latest=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt && matrix.node-version == steps.default.outputs.node-version }}
           tags: |
             type=semver,pattern={{version}},suffix=-node${{ matrix.node-version }}
             type=semver,pattern={{major}}.{{minor}},suffix=-node${{ matrix.node-version }}
-            type=semver,pattern={{major}},suffix=-node${{ matrix.node-version }},enable=${{ needs.floating-tags.outputs.newest == 'true' }}
+            type=semver,pattern={{major}},suffix=-node${{ matrix.node-version }},enable=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt }}
             type=sha,suffix=-node${{ matrix.node-version }}
             type=semver,pattern={{version}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
             type=semver,pattern={{major}}.{{minor}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
-            type=semver,pattern={{major}},enable=${{ needs.floating-tags.outputs.newest == 'true' && matrix.node-version == steps.default.outputs.node-version }}
+            type=semver,pattern={{major}},enable=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt && matrix.node-version == steps.default.outputs.node-version }}
             type=sha,enable=${{ matrix.node-version == steps.default.outputs.node-version }}
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -276,12 +288,12 @@ jobs:
         with:
           images: harperfast/harper-pro
           flavor: |
-            latest=${{ needs.floating-tags.outputs.newest == 'true' }}
+            latest=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt }}
             suffix=-pc,onlatest=true
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}},enable=${{ needs.floating-tags.outputs.newest == 'true' }}
+            type=semver,pattern={{major}},enable=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt }}
             type=sha
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -391,17 +403,16 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: harperfast/harper-pro-gpu
-          # Only the leg that writes the unsuffixed major writes `latest`; otherwise every leg would add it, and the
-          # last to finish would win.
-          flavor: latest=${{ needs.floating-tags.outputs.newest == 'true' && matrix.node-version == steps.default.outputs.node-version }}
+          # Without the leg check every leg would write `latest`, and the last to finish would win.
+          flavor: latest=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt && matrix.node-version == steps.default.outputs.node-version }}
           tags: |
             type=semver,pattern={{version}},suffix=-node${{ matrix.node-version }}
             type=semver,pattern={{major}}.{{minor}},suffix=-node${{ matrix.node-version }}
-            type=semver,pattern={{major}},suffix=-node${{ matrix.node-version }},enable=${{ needs.floating-tags.outputs.newest == 'true' }}
+            type=semver,pattern={{major}},suffix=-node${{ matrix.node-version }},enable=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt }}
             type=sha,suffix=-node${{ matrix.node-version }}
             type=semver,pattern={{version}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
             type=semver,pattern={{major}}.{{minor}},enable=${{ matrix.node-version == steps.default.outputs.node-version }}
-            type=semver,pattern={{major}},enable=${{ needs.floating-tags.outputs.newest == 'true' && matrix.node-version == steps.default.outputs.node-version }}
+            type=semver,pattern={{major}},enable=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt && matrix.node-version == steps.default.outputs.node-version }}
             type=sha,enable=${{ matrix.node-version == steps.default.outputs.node-version }}
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -499,11 +510,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: harperfast/harper-pro-openshift
-          flavor: latest=${{ needs.floating-tags.outputs.newest == 'true' }}
+          flavor: latest=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}},enable=${{ needs.floating-tags.outputs.newest == 'true' }}
+            type=semver,pattern={{major}},enable=${{ needs.floating-tags.outputs.newest-in-attempt == github.run_attempt }}
             type=sha
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
