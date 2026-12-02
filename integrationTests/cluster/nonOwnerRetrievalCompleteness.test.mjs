@@ -149,10 +149,10 @@ suite('A non-owner retrieval socket across a sharding-completeness change', { ti
 		await writeFile(join(holdDirectory, 'release'), '');
 		await waitForCondition(
 			async () =>
-				/\[main\/0\] \[warn\]: \[test\] sent the held sharding baseline broadcast for db "data"/.test(
+				/\[http\/\d+\] \[warn\]: \[test\] handled the sharding baseline broadcast for db "data"/.test(
 					await readLog(reader())
 				),
-			{ description: "the reader's completeness change to reach its threads" }
+			{ description: "the reader's HTTP worker to handle its completeness change" }
 		);
 		const response = await request(reader(), `PublicPlain/${ids[1]}`, { anonymous: true });
 		assert.equal(response.status, 200, JSON.stringify(response));

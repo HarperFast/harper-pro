@@ -872,19 +872,24 @@ async function coordinate(current: View): Promise<void> {
 
 /** Test-only: parks a database's baseline broadcast until `<dir>/release` exists, so a test can open sockets first. */
 const BROADCAST_HOLD_DIRECTORY = process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DIR;
+const holdsBroadcastForTest = (database: string) =>
+	BROADCAST_HOLD_DIRECTORY !== undefined && database === process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DB;
+let bootstrapStopping = false;
 async function broadcastBaselineChange(database: string): Promise<void> {
-	const release =
-		BROADCAST_HOLD_DIRECTORY && database === process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DB
-			? join(BROADCAST_HOLD_DIRECTORY, 'release')
-			: undefined;
-	const held = release !== undefined && !existsSync(release);
-	if (held) {
-		writeFileSync(join(BROADCAST_HOLD_DIRECTORY, 'held'), String(Date.now()));
-		logger.warn?.(`[test] holding the sharding baseline broadcast for db "${database}" until ${release} exists`);
-		while (!existsSync(release)) await delay(50);
+	const release = holdsBroadcastForTest(database) ? join(BROADCAST_HOLD_DIRECTORY!, 'release') : undefined;
+	if (release && !existsSync(release)) {
+		try {
+			writeFileSync(join(BROADCAST_HOLD_DIRECTORY!, 'held'), String(Date.now()));
+			logger.warn?.(`[test] holding the sharding baseline broadcast for db "${database}" until ${release} exists`);
+			while (!existsSync(release)) {
+				if (bootstrapStopping) return;
+				await delay(50);
+			}
+		} catch (error) {
+			logger.warn?.(`[test] could not hold the sharding baseline broadcast for db "${database}"`, error);
+		}
 	}
 	await broadcast({ type: 'sharding-baseline-changed', database }, true);
-	if (held) logger.warn?.(`[test] sent the held sharding baseline broadcast for db "${database}"`);
 }
 
 async function publishLocalBaseline(database: string): Promise<void> {
@@ -927,6 +932,8 @@ export function startShardingBootstrap(): void {
 	onMessageByType('sharding-baseline-changed', ({ database }) => {
 		localLayouts.delete(database);
 		notifyShardingRecoveryChange(database);
+		if (holdsBroadcastForTest(database))
+			logger.warn?.(`[test] handled the sharding baseline broadcast for db "${database}"`);
 	});
 	setResidencyBaselineGuard((database, root) => {
 		if (!localLayouts.get(database)) localLayouts.set(database, shardingLayout(database));
@@ -1018,6 +1025,7 @@ export function startShardingBootstrap(): void {
 		hasWork: () => false,
 		async drain() {
 			stopped = true;
+			bootstrapStopping = true;
 			clearInterval(timer);
 		},
 	});

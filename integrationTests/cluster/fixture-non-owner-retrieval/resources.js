@@ -20,7 +20,6 @@ export class HeldRows extends Resource {
 	}
 }
 
-// Read from this node's shard map, so a test can pick a key the other node owns
 export class Owners extends Resource {
 	get(target) {
 		return tables.Plain.getRecordResidency({ key: target.id });
