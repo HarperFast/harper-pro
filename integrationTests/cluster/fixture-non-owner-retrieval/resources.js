@@ -19,3 +19,9 @@ export class HeldRows extends Resource {
 		return Array.from(table.primaryStore.getRange({ start: true }), (entry) => ({ id: entry.key }));
 	}
 }
+
+export class Owners extends Resource {
+	get(target) {
+		return tables.Plain.getRecordResidency({ key: target.id });
+	}
+}

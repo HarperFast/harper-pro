@@ -7,6 +7,9 @@ import {
 	recordShardingOriginBound,
 } from './shardingOriginAdmission.ts';
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
 import { databases, getDatabases, databaseResidencyBlockReason, onRemovedDB } from '../core/resources/databases.ts';
 import {
@@ -596,7 +599,7 @@ async function enableOrigin(current: View, priorBound = 0): Promise<void> {
 		layouts.set(current.layout, admission);
 	}
 	Atomics.store(readyWord(current.database, current.shard), 0, 1);
-	await broadcast({ type: 'sharding-baseline-changed', database: current.database }, true);
+	await broadcastBaselineChange(current.database);
 }
 
 function view(database: string, shard: number): View {
@@ -867,6 +870,26 @@ async function coordinate(current: View): Promise<void> {
 	await Promise.all(current.members.map((member) => call(member, current, 'activate', { run })));
 }
 
+/** Test-only: parks a database's baseline broadcast until `<dir>/release` exists, so a test can open sockets first. */
+const BROADCAST_HOLD_DIRECTORY = process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DIR;
+const holdsBroadcastForTest = (database: string) =>
+	!!BROADCAST_HOLD_DIRECTORY && database === process.env.HARPER_TEST_HOLD_SHARDING_BROADCAST_DB;
+let bootstrapStopping = false;
+async function broadcastBaselineChange(database: string): Promise<void> {
+	const release = holdsBroadcastForTest(database) ? join(BROADCAST_HOLD_DIRECTORY!, 'release') : undefined;
+	if (release && !existsSync(release)) {
+		try {
+			writeFileSync(join(BROADCAST_HOLD_DIRECTORY!, 'held'), String(Date.now()));
+			logger.warn?.(`[test] holding the sharding baseline broadcast for db "${database}" until ${release} exists`);
+			while (!existsSync(release) && !bootstrapStopping) await delay(50);
+			if (bootstrapStopping) return;
+		} catch (error) {
+			logger.warn?.(`[test] could not hold the sharding baseline broadcast for db "${database}"`, error);
+		}
+	}
+	await broadcast({ type: 'sharding-baseline-changed', database }, true);
+}
+
 async function publishLocalBaseline(database: string): Promise<void> {
 	const release = acquireResidencyMapFence(database, {});
 	let changed = false;
@@ -897,7 +920,7 @@ async function publishLocalBaseline(database: string): Promise<void> {
 	} finally {
 		release();
 	}
-	if (changed) await broadcast({ type: 'sharding-baseline-changed', database }, true);
+	if (changed) await broadcastBaselineChange(database);
 }
 
 export function startShardingBootstrap(): void {
@@ -907,6 +930,8 @@ export function startShardingBootstrap(): void {
 	onMessageByType('sharding-baseline-changed', ({ database }) => {
 		localLayouts.delete(database);
 		notifyShardingRecoveryChange(database);
+		if (holdsBroadcastForTest(database))
+			logger.warn?.(`[test] handled the sharding baseline broadcast for db "${database}"`);
 	});
 	setResidencyBaselineGuard((database, root) => {
 		if (!localLayouts.get(database)) localLayouts.set(database, shardingLayout(database));
@@ -998,6 +1023,7 @@ export function startShardingBootstrap(): void {
 		hasWork: () => false,
 		async drain() {
 			stopped = true;
+			bootstrapStopping = true;
 			clearInterval(timer);
 		},
 	});

@@ -7542,10 +7542,26 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	// Without serialization, awaiting inside the handler would let concurrent message handlers
 	// share the consumer queue and defeat the per-record backpressure below.
 	let messageProcessing: Promise<void> = Promise.resolve();
+	// replication/DESIGN.md: which sockets a sharding-completeness change closes, and when
+	let shardingRecoveryOwed = false;
+	// set by the first stream frame, for a peer that streams without this node's SUBSCRIPTION_REQUEST
+	let receivingStream = false;
+	function refreshOwedShardingRecovery(): boolean {
+		if (!shardingRecoveryOwed) return false;
+		if (!wsClosed) {
+			wsClosed = true;
+			close(1011, 'Sharding completeness changed; refreshing source agreement');
+		}
+		return true;
+	}
 	const stopShardingRecoveryWatch = onShardingRecoveryChange((database) => {
-		if (database !== databaseName || wsClosed || !residencyIdentityBound) return;
-		wsClosed = true;
-		close(1011, 'Sharding completeness changed; refreshing source agreement');
+		if (database !== databaseName || wsClosed) return;
+		shardingRecoveryOwed = true;
+		if (
+			residencyIdentityBound &&
+			(options.connection?.nodeSubscriptions?.length > 0 || activeNodeSubscriptions?.length > 0 || receivingStream)
+		)
+			refreshOwedShardingRecovery();
 	});
 	ws.on('close', stopShardingRecoveryWatch);
 	const stopShardingConfigurationWatch = onShardingConfigurationChange(() => {
@@ -9036,6 +9052,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						(getSharedStatus().buffer as any).notify();
 						break;
 					case COPY_START: {
+						if (refreshOwedShardingRecovery()) return;
+						receivingStream = true;
 						shardingAdmissionDirty = true;
 						refreshShardingAdmission();
 						projectionCopy = message[4]?.shardingProjection === true;
@@ -9703,6 +9721,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						break;
 					}
 					case SUBSCRIPTION_REQUEST: {
+						if (refreshOwedShardingRecovery()) return;
 						if (missingShardingOriginStart(databaseName)) {
 							wsClosed = true;
 							close(
@@ -9751,6 +9770,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// permission check to make sure that this node is allowed to subscribe to this database, that is that
 						// we have publish permission for this node/database
 						let subscriptionToHdbNodes, whenSubscribedToHdbNodes;
+						const endSubscriptionSetup = () => {
+							closed = true;
+							subscriptionToHdbNodes?.end();
+						};
 						let sentNodeIds = new Set<number>();
 						let closed = false;
 						let auditLogIterable: Iterable<AuditRecord> & {
@@ -9914,26 +9937,39 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 									isClosed: () => closed || wsClosed,
 								}))
 							) {
-								closed = true;
+								endSubscriptionSetup();
 								close(1008, `Unauthorized database subscription to ${databaseName}`);
 								return;
 							}
-							if (closed || supersededOrClosed()) return;
-							const localName = getThisNodeName();
-							const requested = Math.max(
-								requestedOriginCursors?.[localName] ?? 0,
-								...nodeSubscriptions.filter((node) => node.name === localName).map((node) => node.startTime ?? 0)
-							);
+							if (closed || supersededOrClosed()) return endSubscriptionSetup();
+							// the recovery bound outlives this setup
+							if (shardingRecoveryOwed) {
+								endSubscriptionSetup();
+								refreshOwedShardingRecovery();
+								return;
+							}
 							try {
+								const localName = getThisNodeName();
+								const requested = Math.max(
+									requestedOriginCursors?.[localName] ?? 0,
+									...nodeSubscriptions.filter((node) => node.name === localName).map((node) => node.startTime ?? 0)
+								);
 								await noteShardingResumeBound(databaseName, requested, remoteNodeName);
 							} catch (error) {
+								endSubscriptionSetup();
 								if (!(error instanceof ResidencyPlacementError) || error.statusCode !== 503) throw error;
 								logger.debug?.(connectionId, error.message);
 								wsClosed = true;
 								close(1011, 'Sharding subscription is waiting for local origin certification');
 								return;
 							}
-							if (closed || supersededOrClosed()) return;
+							if (closed || supersededOrClosed()) return endSubscriptionSetup();
+						}
+						// restrictedSendingOrigins predates the awaits above
+						if (shardingRecoveryOwed) {
+							endSubscriptionSetup();
+							refreshOwedShardingRecovery();
+							return;
 						}
 
 						if (auditSubscription) {
@@ -9945,7 +9981,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						updateSendingSubscription = undefined;
 						if (nodeSubscriptions.length === 0)
 							// this means we are unsubscribing
-							return;
+							return endSubscriptionSetup();
 						const firstNode = nodeSubscriptions[0];
 						// Tables excluded from outgoing replication to this peer+database. Prefer this node's
 						// config-route sendsTo (the `sendRoute` resolved above), falling back to the peer's hdb_nodes
@@ -11734,6 +11770,10 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				throw new Error('Sharding requires a configured peer identity');
 			if (!(await whenSubscriptionResolved())) return;
 			if (connectionSuperseded()) return;
+			if (!receivingStream) {
+				if (refreshOwedShardingRecovery()) return;
+				receivingStream = true;
+			}
 			refreshShardingAdmission();
 			// The origin's log key for every record in this body, read once. It is what the apply
 			// transaction commits under, so the destination's log for this origin keeps the origin's clock
@@ -13666,6 +13706,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		}, ownOriginRetryBackoff.nextDelay() ?? OWN_ORIGIN_RETRY_MAX_MS).unref();
 	}
 	function sendSubscriptionRequestUpdate() {
+		if (options.connection?.nodeSubscriptions?.length > 0 && refreshOwedShardingRecovery()) return;
 		refreshShardingAdmission();
 		// once we have received the node name, and we know the database name that this connection is for,
 		// we can send a subscription request, if no other threads have subscribed.
