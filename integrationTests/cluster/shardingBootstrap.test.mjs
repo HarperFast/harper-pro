@@ -12,7 +12,7 @@ import {
 	stopAndTeardownNodes,
 	waitForCondition,
 } from './clusterShared.mjs';
-import { ECHO_LIMIT, ECHO_REPORT_CAP, auditEchoViolations } from './auditEchoBudget.mjs';
+import { ECHO_LIMIT, auditEchoViolations } from './auditEchoBudget.mjs';
 
 process.env.HARPER_INTEGRATION_TEST_INSTALL_SCRIPT = join(import.meta.dirname, '..', '..', 'dist', 'bin', 'harper.js');
 const fixture = join(import.meta.dirname, 'fixture-sharding-quarantine');
@@ -127,9 +127,17 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 			});
 			assert.equal(response.status, 200);
 			const report = await response.json();
-			if (report.repeated?.length)
-				console.log(`Node ${i} audit entries logged more than ${ECHO_LIMIT} times:`, JSON.stringify(report));
-			const violations = auditEchoViolations(report, i === tolerance?.node ? tolerance : undefined);
+			let violations;
+			try {
+				violations = auditEchoViolations(report, i === tolerance?.node ? tolerance : undefined);
+			} catch (error) {
+				throw new Error(`node ${i} after ${lastWrite}: ${error.message}`, { cause: error });
+			}
+			if (report.length)
+				console.log(
+					`Node ${i} logged audit entries more than ${ECHO_LIMIT} times after ${lastWrite}:`,
+					JSON.stringify(report)
+				);
 			assert.ok(
 				violations.length === 0,
 				`node ${i} logged audit entries over budget; a first delivery carrying copies logs at most a few, a re-log loop thousands: ${JSON.stringify(violations)}`
@@ -201,20 +209,24 @@ export class BootstrapBlob extends Resource {
 }
 export class BootstrapEcho extends Resource {
  get() {
-  const repeated = [];
+  const longestByLog = new Map();
   for (const [table, Table] of [['Rows', tables.Rows], ['hdb_nodes', databases.system.hdb_nodes]]) {
    const counts = new Map();
    for (const entry of Table.auditStore.getRange({ start: 1, includeLogName: true })) {
     if (entry.tableId !== Table.tableId) continue;
     const key = [entry.logName, entry.txnLogKey, entry.recordId, entry.type].join(' ');
-    const counted = counts.get(key);
-    if (counted) counted.count++;
-    else counts.set(key, { table, logName: entry.logName, key, count: 1 });
+    const count = (counts.get(key) ?? 0) + 1;
+    counts.set(key, count);
+    if (count <= ${ECHO_LIMIT}) continue;
+    const longest = longestByLog.get(table + ' ' + entry.logName);
+    if (!longest) longestByLog.set(table + ' ' + entry.logName, { table, logName: entry.logName, key, count, entriesOver: 1 });
+    else {
+     if (count === ${ECHO_LIMIT + 1}) longest.entriesOver++;
+     if (count > longest.count) Object.assign(longest, { key, count });
+    }
    }
-   for (const counted of counts.values()) if (counted.count > ${ECHO_LIMIT}) repeated.push(counted);
   }
-  repeated.sort((a, b) => b.count - a.count);
-  return { repeated: repeated.slice(0, ${ECHO_REPORT_CAP}), total: repeated.length };
+  return Array.from(longestByLog.values());
  }
 }
 export class BootstrapLocal extends Resource {
