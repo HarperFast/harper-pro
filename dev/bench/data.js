@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796630262384,
+  "lastUpdate": 1796630265790,
   "repoUrl": "https://github.com/HarperFast/harper-pro",
   "entries": {
     "YCSB Cluster Throughput": [
@@ -20283,6 +20283,73 @@ window.BENCHMARK_DATA = {
           {
             "name": "E scan p99 — short ranges",
             "value": 146.64,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "424130a450524a7064a033e4a5edea8127dc4ffc",
+          "message": "Keep a non-owner's retrieval socket open across a sharding-completeness change (#1523)\n\n* Keep a non-owner's retrieval socket open across a sharding-completeness change\n\nA node's sharding-completeness change (sharding-baseline-changed) closed\nevery identity-bound socket for the database with 1011, including an HTTP\nworker's cache-miss retrieval socket. Its in-flight GET_RECORD was rejected,\nor the next read found the socket down, and Replicator.load answered 502\n(nonOwnerRetrievalConnection.test.mjs:129 on main).\n\nThe stale state a completeness change leaves (this node's NODE_NAME\ncertificate and starts, the sender's subscribe-time origin restriction) only\nmatters to a replication stream; GET_RECORD checks completeness per request.\nreplicateOverWS now closes at once only a bound socket carrying a stream.\nAny other socket records the change and closes with the same 1011 before a\nstream starts on it: sending or receiving SUBSCRIPTION_REQUEST (rechecked\nafter the inbound setup awaits), or receiving COPY_START or an audit frame.\nA change that lands before the peer identifies is no longer dropped.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_017xoBAAEXRQU8ZhkX8JMrby\nDispatch-Task: proposal-kriszyp-ci-harper-pro-non-owner-retrieval-1011-502-513a68\n\n* Close a stale subscription setup before its recovery bound, and a socket once it streams\n\nRound-1 review fixes:\n- A completeness change during the inbound setup's send-authorization\n  await now abandons the setup before noteShardingResumeBound records a\n  bound, and the 503 exit there ends the hdb_nodes watch too.\n- A socket that started receiving a stream without this node's\n  SUBSCRIPTION_REQUEST (receivingStream) is closed at the change at once,\n  so a copy it is running stops instead of finishing on stale admission.\n- The integration test reads a second, cold key after the change, waits\n  for the held broadcast to be sent (a positive log control), waits for\n  the owner's shard map before picking keys, and always tears down.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_017xoBAAEXRQU8ZhkX8JMrby\nDispatch-Task: proposal-kriszyp-ci-harper-pro-non-owner-retrieval-1011-502-513a68\n\n* Treat an emptied inbound subscription as carrying no stream\n\nAn empty SUBSCRIPTION_REQUEST ends the sender's stream, so a completeness\nchange records the refresh on that socket instead of closing it, and a\nlater SUBSCRIPTION_REQUEST takes it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_017xoBAAEXRQU8ZhkX8JMrby\nDispatch-Task: proposal-kriszyp-ci-harper-pro-non-owner-retrieval-1011-502-513a68\n\n* End the hdb_nodes watch on every partial-setup exit; worker-side test signal\n\nRound-2 review fixes:\n- Every exit of an inbound SUBSCRIPTION_REQUEST setup after the hdb_nodes\n  watch registers now ends it (endSubscriptionSetup), not only the stale\n  completeness exit.\n- An outbound connection with emptied subscriptions carries no stream, the\n  same as an emptied inbound one.\n- The audit-frame check reads the owed flag inline and writes\n  receivingStream only on the first frame.\n- The test hold stops polling when bootstrap drains and falls through to\n  the broadcast if it cannot write its marker; each thread logs when it\n  handled a held database's broadcast, and the integration test waits for\n  the HTTP worker's line before its second read.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_017xoBAAEXRQU8ZhkX8JMrby\nDispatch-Task: proposal-kriszyp-ci-harper-pro-non-owner-retrieval-1011-502-513a68\n\n* Keep an emptied outbound leg for its terminal close; one flag read per audit frame\n\nRound-3 review fixes:\n- An outbound connection whose subscriptions were emptied waits for its\n  own terminal close, even if it streamed before, so a completeness change\n  only records the refresh on it.\n- The non-503 rethrow and the unsubscribe return of the inbound setup end\n  the hdb_nodes watch too.\n- The audit-frame path reads one flag per frame once a stream has started.\n- The test hold rechecks the bootstrap drain after its wait and stays off\n  for an empty directory variable.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_017xoBAAEXRQU8ZhkX8JMrby\nDispatch-Task: proposal-kriszyp-ci-harper-pro-non-owner-retrieval-1011-502-513a68\n\n* Close a socket with any stream evidence at once; resume bound math inside its try\n\nRound-4 review fixes:\n- The watcher again closes at once a bound socket with a non-empty\n  subscription list or one that has received a stream frame, even if its\n  outbound list was later emptied: keeping such a leg open let in-flight\n  frames apply under the stale agreement, and the close matches what the\n  watcher did before this branch.\n- The resume-bound computation runs inside the try that ends the\n  hdb_nodes watch on failure.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_017xoBAAEXRQU8ZhkX8JMrby\nDispatch-Task: proposal-kriszyp-ci-harper-pro-non-owner-retrieval-1011-502-513a68\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T20:42:55Z",
+          "url": "https://github.com/HarperFast/harper-pro/commit/424130a450524a7064a033e4a5edea8127dc4ffc"
+        },
+        "date": 1796630265711,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 10.15,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 9.75,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 10.95,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 27.65,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 26.95,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 25.73,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 51.17,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 135.45,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 55.14,
             "unit": "ms"
           }
         ]
