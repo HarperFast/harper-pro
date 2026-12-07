@@ -841,7 +841,6 @@ async function getLastUpdatedRecord(): Promise<{ targetTimestamps: Record<string
 	}
 	const allDb: Record<string, any> = await leaderRequest({ operation: 'describe_all' });
 	for (const db in allDb) {
-		// requestId is part of the describe response so we ignore it
 		if (typeof allDb[db] !== 'object') continue;
 		if (!isReplicatedDatabase(db, shardedReplicates) && !isExplicitDatabaseSubscription(leaderNode?.subscriptions, db))
 			continue;
@@ -865,7 +864,6 @@ function findMostRecentTimestamp(dbObj: Record<string, any>): number {
 	let mostRecent = 0;
 	for (const table in dbObj) {
 		const tableObj = dbObj[table];
-		// requestId is part of the describe response so we ignore it
 		if (typeof tableObj !== 'object' || tableObj == null) continue;
 		if (tableObj.last_updated_record > mostRecent) {
 			mostRecent = tableObj.last_updated_record;
@@ -1177,8 +1175,7 @@ async function cloneSchemas(): Promise<void> {
 		return;
 	}
 
-	// `describe_all` returns `{ databaseName: { tableName: { name, schema, attributes, hash_attribute, ... } } }`,
-	// plus a `requestId` sibling we need to skip.
+	// `describe_all` returns `{ databaseName: { tableName: { name, schema, attributes, hash_attribute, ... } } }`.
 	const { createSchema, createTable } = await import('../core/dataLayer/schema.js');
 	const { databases } = await import('../core/resources/databases.js');
 
@@ -1247,9 +1244,16 @@ async function leaderRequest(operation: { operation: string; [key: string]: any 
 		// Dynamically importing the replicator module because it was causing early import of rootpath var on
 		// install before it was initialized.
 		const { sendOperationToNode } = await import('../replication/replicator.js');
-		return sendOperationToNode({ url: leaderReplicationURL }, operation, {
+		const answer: any = await sendOperationToNode({ url: leaderReplicationURL }, operation, {
 			rejectUnauthorized: !allowSelfSigned,
 		});
+		// The replication socket adds `requestId` to an object answer; HTTP never sends it. A clone copies unknown
+		// config roots, so a stray `requestId` would become one.
+		if (answer && typeof answer === 'object' && !Array.isArray(answer) && Object.hasOwn(answer, 'requestId')) {
+			const { requestId: _requestId, ...result } = answer;
+			return result;
+		}
+		return answer;
 	}
 
 	return readLeaderResponse(await postToLeader(leaderHTTPTarget(), operation));
