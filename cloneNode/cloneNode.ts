@@ -48,6 +48,8 @@ import {
 	reusableCloneAttemptId,
 } from './cloneAttempt.ts';
 import { createBackoff } from '../replication/backoff.ts';
+import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
+import { cloneRootEntries, flatCopiedRoots } from './configEntries.ts';
 import {
 	isExplicitDatabaseSubscription,
 	isReplicatedDatabase as isReplicatedDatabaseUnder,
@@ -113,34 +115,6 @@ const VERSION_PROBE_MAX_DELAY_MS = 4000;
 const MIN_MAX_CLONE_DURATION_MS = 3600000;
 const DEFAULT_REPLICATION_PORT = '9933';
 const CLONE_ATTEMPT_ENV = 'HARPER_CLONE_ATTEMPT';
-
-const CONFIG_TO_EXCLUDE_FROM_CLONE = {
-	clustering_nodename: true,
-	clustering_leafserver_streams_path: true,
-	clustering_tls_certificate: true,
-	clustering_tls_privatekey: true,
-	clustering_tls_certificateauthority: true,
-	logging_file: true,
-	logging_root: true,
-	logging_rotation_path: true,
-	operationsapi_network_domainsocket: true,
-	operationsapi_tls_certificate: true,
-	operationsapi_tls_privatekey: true,
-	operationsapi_tls_certificateauthority: true,
-	rootpath: true,
-	storage_path: true,
-	storage_audit_path: true,
-	databases: true,
-	mqtt_network_mtls_certificateauthority: true,
-	componentsroot: true,
-	tls_certificate: true,
-	tls_privatekey: true,
-	tls_certificateauthority: true,
-	replication_hostname: true,
-	replication_url: true,
-	cloned: true,
-	node_hostname: true,
-};
 
 type ParsedValues = {
 	'leader-url'?: string;
@@ -214,6 +188,7 @@ const usingCertAuth: boolean = !(leaderUsername && leaderPassword) && !leaderTok
 let harperLogger: any;
 let leaderReplicationURL: string;
 let hdbConfig: Record<string, any> = {};
+let localConfig: Record<string, any> = {};
 let freshClone: boolean = false;
 
 export async function cloneNode(): Promise<void> {
@@ -254,8 +229,9 @@ export async function cloneNode(): Promise<void> {
 	if (harperConfigPath) {
 		try {
 			const yamlContent: string = readFileSync(harperConfigPath, 'utf8');
-			const hdbConfigJson: Record<string, any> = yaml.parse(yamlContent);
-			hdbConfig = flattenConfig(hdbConfigJson);
+			const parsedConfig: Record<string, any> = yaml.parse(yamlContent) ?? {};
+			hdbConfig = flattenConfig(parsedConfig);
+			localConfig = parsedConfig;
 		} catch (err) {
 			log(`Error reading existing config file ${harperConfigPath} on clone: ${err}`, 'error');
 		}
@@ -1109,7 +1085,7 @@ async function cloneConfig(): Promise<Record<string, any>> {
 		configData[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
 	}
 
-	const flattenedLeaderConfig: Record<string, any> = flattenConfig(leaderConfigData);
+	const flattenedLeaderConfig: Record<string, any> = flattenConfig(flatCopiedRoots(leaderConfigData));
 	for (const [param, value] of Object.entries(flattenedLeaderConfig)) {
 		// Skip objects (except arrays) and explicitly excluded parameters
 		const isNonArrayObject = value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -1129,7 +1105,7 @@ async function cloneConfig(): Promise<Record<string, any>> {
 	}
 
 	// Override with local config values (excluding nested objects, but including databases array)
-	for (const [param, value] of Object.entries(hdbConfig)) {
+	for (const [param, value] of Object.entries(flattenConfig(flatCopiedRoots(localConfig)))) {
 		const isNonArrayObject = param !== 'databases' && typeof value === 'object' && !Array.isArray(value);
 		if (isNonArrayObject) {
 			continue;
@@ -1143,7 +1119,7 @@ async function cloneConfig(): Promise<Record<string, any>> {
 	Object.assign(configData, cliArgs);
 
 	// Write final configuration to file
-	createConfigFile(configData, true);
+	createConfigFile(configData, true, cloneRootEntries(leaderConfigData, localConfig));
 
 	return leaderConfigData;
 }
