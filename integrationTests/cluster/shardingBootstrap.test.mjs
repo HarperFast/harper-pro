@@ -131,11 +131,11 @@ suite('Native sharding bootstrap', { timeout: 600_000 }, (ctx) => {
 			try {
 				violations = auditEchoViolations(report, i === tolerance?.node ? tolerance : undefined);
 			} catch (error) {
-				throw new Error(`node ${i} after ${lastWrite}: ${error.message}`, { cause: error });
+				throw new Error(`node ${i} at the ${lastWrite} check: ${error.message}`, { cause: error });
 			}
 			if (report.length)
 				console.log(
-					`Node ${i} logged audit entries more than ${ECHO_LIMIT} times after ${lastWrite}:`,
+					`Node ${i} holds audit entries logged more than ${ECHO_LIMIT} times at the ${lastWrite} check:`,
 					JSON.stringify(report)
 				);
 			assert.ok(
@@ -219,9 +219,12 @@ export class BootstrapEcho extends Resource {
     counts.set(key, count);
     if (count <= ${ECHO_LIMIT}) continue;
     const longest = longestByLog.get(table + ' ' + entry.logName);
-    if (!longest) longestByLog.set(table + ' ' + entry.logName, { table, logName: entry.logName, key, count, entriesOver: 1 });
+    if (!longest) longestByLog.set(table + ' ' + entry.logName, { table, logName: entry.logName, key, count, entriesOver: 1, keysOver: [key] });
     else {
-     if (count === ${ECHO_LIMIT + 1}) longest.entriesOver++;
+     if (count === ${ECHO_LIMIT + 1}) {
+      longest.entriesOver++;
+      if (longest.keysOver.length < 5) longest.keysOver.push(key);
+     }
      if (count > longest.count) Object.assign(longest, { key, count });
     }
    }
