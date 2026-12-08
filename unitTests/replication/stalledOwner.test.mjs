@@ -5,11 +5,7 @@
  * reports cannot move the entry its replacement now owns.
  */
 import assert from 'node:assert';
-import {
-	isWorkerSilent,
-	replicationWorkers,
-	WORKER_SILENCE_THRESHOLD_MS,
-} from '#src/replication/replicationWorkers';
+import { isWorkerSilent, replicationWorkers, WORKER_SILENCE_THRESHOLD_MS } from '#src/replication/replicationWorkers';
 import {
 	confirmSilentWorkers,
 	dispatchSubscriptionRequest,
