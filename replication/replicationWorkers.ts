@@ -1,4 +1,4 @@
-import { workers } from '../core/server/threads/manageThreads.js';
+import { sinceLastWorkerReport, workers } from '../core/server/threads/manageThreads.js';
 import { isWorkerPoolActive } from '../core/server/threads/workerPools.ts';
 import { THREAD_TYPES } from '../core/utility/hdbTerms.ts';
 
@@ -18,6 +18,18 @@ export function isReplicationWorker(worker: any): boolean {
 
 export function replicationWorkers(liveWorkers: any[] = workers): any[] {
 	return liveWorkers.filter(isReplicationWorker);
+}
+
+/**
+ * A worker whose event loop has not turned over for this long cannot run a subscription: the re-drives and
+ * unsubscribes posted to it sit in its port until it yields again, which in the field was hours (harper#4923).
+ * Matches the bound core's pinned-event-loop warning and ITC acknowledgement timeout already use.
+ */
+export const WORKER_SILENCE_THRESHOLD_MS = 30_000;
+
+export function isWorkerSilent(worker: any, now = Date.now()): boolean {
+	const silence = sinceLastWorkerReport(worker, now);
+	return silence !== undefined && silence >= WORKER_SILENCE_THRESHOLD_MS;
 }
 
 /**
