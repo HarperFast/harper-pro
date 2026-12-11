@@ -449,7 +449,7 @@ jobs:
   #      secret, and the name it logs in as (the organization name, for an
   #      organization access token) as the DOCKERHUB_OPENSHIFT_PULL_USERNAME repo
   #      variable. Red Hat keeps the token from the last submission, so when
-  #      replacing a token, wait until every run queued before the change has
+  #      replacing this token, wait until every run queued before the change has
   #      finished, then start a run and revoke the old token on Docker Hub once
   #      that run has submitted.
   #   4. Set the REDHAT_CERTIFY_ENABLED repo variable to 'pull-only'.
