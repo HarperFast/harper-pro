@@ -6,8 +6,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 
-// Runs certify-openshift's shipped `run:` steps with `preflight` stubbed. `preflight --submit` sends
-// docker-config.json to Red Hat, so these pin that it is built from the pull-only credential alone.
+// `preflight --submit` sends docker-config.json to Red Hat, so it must come from the pull-only credential alone.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const certify = parse(readFileSync(join(root, '.github/workflows/publish-docker.yaml'), 'utf8')).jobs[
 	'certify-openshift'
