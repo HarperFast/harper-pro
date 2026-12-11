@@ -2,7 +2,7 @@
 
 CI workflows.
 
-**Read this when:** changing what the release cherry-pick decides to pick, or what `companion-check` lets merge.
+**Read this when:** changing what the release cherry-pick decides to pick, what `companion-check` lets merge, or which Docker Hub login the OpenShift certification hands Red Hat.
 
 Index of every design note: [DESIGN.md](../DESIGN.md).
 
@@ -19,3 +19,7 @@ The net change is `MERGE_BASE..HEAD_SHA` when the job replays the PR's commits, 
 The `companion-check` status is the one gate every PR passes on every push and body edit, so the declaration rule lives there and not only in Dispatch's pre-PR CLI (`dispatch/lib/companion.mjs`, whose settle-branch rule this ports; keep the two in step). Without a `Depends-on:` marker, each gitlink the PR adds or moves must name a commit that `compare <settle>...<sha>` reports `behind` or `identical`. The settle branch is the submodule repo's branch named like the PR's base, else its default branch, never `.gitmodules` `branch =`, which says `main` on every release line. Unsettled is `failure`, since only a body edit or a re-point fixes it; anything the check could not read is `pending`. A PR with a marker is judged on its companions alone.
 
 Gitlinks come from `pulls.listFiles`: an entry is one when its patch adds `Subproject commit <sha>` and its `sha` is that commit. GitHub drops the patch, and zeroes the line counts, for binary and empty files and for every entry past a page's diff budget (microsoft/TypeScript#28572 at `per_page=100`: entries from about 86 on), so a patchless entry is decided by the head commit's recursive tree (mode `160000`), never by its counts. The listing stops at 3000 files, so a listing that long certifies nothing. The submodule repo comes from the contents API at the PR head, never the parent repo's own remote, and these lookups use only `GITHUB_TOKEN` because the URL is PR-controlled. Commit statuses are per SHA, so two PRs sharing a head on different bases share one verdict. `build-tools/companion-check.test.mjs` runs the embedded script against fakes shaped like the live API.
+
+## Red Hat certification only ever receives a pull-only Docker Hub login (`workflows/publish-docker.yaml`)
+
+`preflight --submit` sends the docker config it pulls with to Red Hat, which keeps it, so `certify-openshift` builds that config from `DOCKERHUB_OPENSHIFT_PULL_USERNAME` and `DOCKERHUB_OPENSHIFT_PULL_TOKEN` alone and never maps `DOCKERHUB_TOKEN`, the push token every publish job logs in with. Revisions from before that change, on old tags and on release branches without it, run on `REDHAT_CERTIFY_ENABLED == 'true'` and send the push token, so the enabling value is `pull-only`. This revision still runs on `true`, only so its first step can fail with an `::error::` and the switch is not missed as a silent skip. `unitTests/github/publishDocker.test.mjs` pins the credential references, the guard's place as the first step, and the config.
