@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797062401359,
+  "lastUpdate": 1797062404439,
   "repoUrl": "https://github.com/HarperFast/harper-pro",
   "entries": {
     "YCSB Cluster Throughput": [
@@ -20878,6 +20878,73 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 57.24,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "38824dbad84661ca41f3f0b03c7e11fff7431491",
+          "message": "Let the sharding bootstrap echo check tolerate a retired origin's bounded hdb_nodes re-logs on node 3 (#1527) (#1528)\n\n* Keep the sharding bootstrap echo check at three copies, except node 3's bounded re-logs of the retired origin's hdb_nodes entries\n\nshardingBootstrap.test.mjs's assertNoEcho has failed on one cluster leg in about\n1 of 3 main runs since 2026-11-20, and on two legs at 4115a9fe6. Every failure\nhas the same fingerprint: at the post-restore check, node 3 (offline while test\n4 removed the original node 2) holds 4 to 12 copies of one of that retired\norigin's hdb_nodes entries. That is a bounded product defect, filed as #1527,\nnot the re-log loop (#1306, thousands of copies) the check exists to catch.\n\nBootstrapEcho now reports every entry logged more than three times (capped,\nwith the total) instead of a single maximum, and a pure helper,\nauditEchoViolations, applies the limits. Every entry keeps the limit of three,\nexcept that at the post-restore check node 3's hdb_nodes entries from a\nretired origin may reach 50: 4x the worst seen, far below the smallest loop\nseen (1,417). A report cut at the cap, or a malformed one, fails. assertNoEcho\nlogs any repeated entries it sees, so CI records the counts.\n\nRefs #1527\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: main-red-kriszyp_harper-pro_4115a9fe6_f0efc59e\n\n* Report the most-copied entry per table and log, so no diagnostic cap can fail the echo check\n\nBootstrapEcho returned every entry over three copies, capped at 200, and a\nreport cut at the cap failed even when every entry was within its budget.\nThe budgets are per table and log, so the fixture now reports the most-copied\nentry for each table and log that has one over three copies, with how many\nentries there are over three. The response stays a few rows and needs no cap.\n\nauditEchoViolations now rejects a report that is not that list, an entry\nwithout a table, or a count of three or less, and assertNoEcho names the node\nand checkpoint when it does. It logs the report only after validating it.\n\nRefs #1527\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: main-red-kriszyp_harper-pro_4115a9fe6_f0efc59e\n\n* Name up to five over-limit entries per log in the echo report, and word it as a check, not a time\n\nThe report kept only the most-copied entry per table and log, so the other\nentries over three copies lost their identity; narrowing the #1527 tolerance\nto a record or operation needs them. Each group now lists up to five of them.\nThe audit scan counts the whole log, so the log line and the error context say\n\"at the <write> check\" rather than \"after <write>\".\n\nRefs #1527\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nDispatch-Task: main-red-kriszyp_harper-pro_4115a9fe6_f0efc59e\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T04:00:52Z",
+          "url": "https://github.com/HarperFast/harper-pro/commit/38824dbad84661ca41f3f0b03c7e11fff7431491"
+        },
+        "date": 1797062404351,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 10.36,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 12.32,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 18.37,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 26.18,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 26.72,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 25.05,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 49.7,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 63.02,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 109.31,
             "unit": "ms"
           }
         ]
