@@ -433,6 +433,21 @@ the error body is the same report. Two operators applying concurrently from diff
 double-grant: each node's `planStage` refuses a second set at the same generation, so one of them
 reports `incomplete` and re-runs.
 
+### A named generation is the caller's fence
+
+An unnumbered call plans one past whatever floor it surveys, so a call built before a membership
+change and delivered after it applies its older list. A call that names `generation` G — the caller's
+observed floor plus one — cannot: `planStage` refuses G on a row whose floor reached G with another
+digest, and `planActivate` refuses anything but the staged `(G, digest)`, both under the row lock, on
+every version. Floors never fall, so such a call can never complete. `overtakenAt`
+(`recordLockApply.ts`) names exactly those rows, so the `stale` answer never disagrees with what
+refused: the survey checks it ahead of every other refusal (a stale call's unreachable or unlisted
+node is usually the change that made it stale), and a failed stage or activate re-surveys the refusing
+nodes, since a hop error crosses the wire as text. The initiator's own row is not counted: nothing
+writes it, so it cannot refuse G. After a hop the outcome stays `incomplete` and 503, because some
+nodes may have staged; only the survey's `stale` means nothing was written. An unnumbered call is
+never classified: re-planning is its contract.
+
 ### Fenced nodes (harper-pro#973)
 
 Without `fenced`, a permanently stopped member of the current ring blocks every transition: listing it

@@ -172,7 +172,7 @@ describe('planSurvey: what refuses before anything is staged', () => {
 		);
 	});
 
-	it('runs planStage as a dry run: a generation at or below a floor, or a different set at a staged generation, refuses', () => {
+	it('a named generation at or below a floor, or a different set at a staged generation, refuses as stale', () => {
 		const below = planSurvey(
 			'db',
 			homes,
@@ -181,7 +181,8 @@ describe('planSurvey: what refuses before anything is staged', () => {
 			replies({ a: reply('a', { highestActedOn: 3 }), b: reply('b'), c: reply('c') })
 		);
 		assert.strictEqual(below.action, 'refuse');
-		assert.match(below.reason, /a would refuse to stage: generation 1 is not greater than 3/);
+		assert.strictEqual(below.status, 409);
+		assert.deepStrictEqual(below.stale, { step: 'survey', currentGeneration: 3, nodes: ['a'] });
 		const different = planSurvey(
 			'db',
 			homes,
@@ -194,7 +195,7 @@ describe('planSurvey: what refuses before anything is staged', () => {
 			})
 		);
 		assert.strictEqual(different.action, 'refuse');
-		assert.match(different.reason, /already staged with a different home set/);
+		assert.deepStrictEqual(different.stale, { step: 'survey', currentGeneration: 2, nodes: ['a'] });
 	});
 
 	it('derives the generation as one past the highest floor, for a topology change or a stray highestActedOn', () => {
@@ -280,6 +281,100 @@ describe('planSurvey: what refuses before anything is staged', () => {
 			})
 		);
 		assert.strictEqual(other.generation, 3);
+	});
+});
+
+describe('planSurvey: a call that names its generation is refused as stale once a node passed it', () => {
+	const homes = ['a', 'b', 'c'];
+	const removal = state(3, ['a', 'b']);
+	const servingRemoval = (extra = {}) =>
+		replies({
+			a: reply('a', { active: removal, highestActedOn: 3 }),
+			b: reply('b', { active: removal, highestActedOn: 3 }),
+			...extra,
+		});
+
+	it('a delayed call pinned below the active generation is stale, ahead of the unreachable and unlisted refusals', () => {
+		// c was removed at generation 3 and has since stopped: the delayed re-add must not read as "c is down".
+		const unreachable = planSurvey('db', homes, homes, 2, servingRemoval({ c: { error: 'ECONNREFUSED' } }));
+		assert.strictEqual(unreachable.action, 'refuse');
+		assert.strictEqual(unreachable.status, 409);
+		assert.deepStrictEqual(unreachable.stale, { step: 'survey', currentGeneration: 3, nodes: ['a', 'b'] });
+		assert.match(unreachable.reason, /^generation 2 is stale: a, b already acted on generation 3/);
+		assert.match(unreachable.reason, /Nothing was written/);
+		const grown = state(4, ['a', 'b', 'd']);
+		const unlisted = planSurvey(
+			'db',
+			homes,
+			homes,
+			2,
+			replies({ a: reply('a', { active: grown, highestActedOn: 4 }), b: reply('b'), c: reply('c') })
+		);
+		assert.deepStrictEqual(unlisted.stale, { step: 'survey', currentGeneration: 4, nodes: ['a'] });
+	});
+
+	it('its own progress is not stale: rows it staged, and a node already active at it, resume', () => {
+		const target = state(2, homes, { quiesce: homes });
+		const plan = planSurvey(
+			'db',
+			homes,
+			homes,
+			2,
+			replies({
+				a: reply('a', { staged: target, highestActedOn: 2 }),
+				b: reply('b', { staged: target, highestActedOn: 2 }),
+				c: reply('c', { active: state(2, homes), highestActedOn: 2 }),
+			})
+		);
+		assert.strictEqual(plan.action, 'proceed');
+		assert.deepStrictEqual([...plan.alreadyStaged].sort(), ['a', 'b']);
+		assert.deepStrictEqual([...plan.alreadyActive], ['c']);
+	});
+
+	it('another home map staged at the same generation is stale', () => {
+		const plan = planSurvey(
+			'db',
+			homes,
+			homes,
+			2,
+			replies({
+				a: reply('a', { staged: state(2, ['a', 'b'], { quiesce: homes }), highestActedOn: 2 }),
+				b: reply('b'),
+				c: reply('c'),
+			})
+		);
+		assert.deepStrictEqual(plan.stale, { step: 'survey', currentGeneration: 2, nodes: ['a'] });
+	});
+
+	it('a database that inherits a default at or past the generation is stale', () => {
+		const inherited = { generation: 5, homes, digest: digestOf(5, homes, 'default') };
+		const plan = planSurvey(
+			'db',
+			homes,
+			homes,
+			5,
+			replies({
+				a: reply('a', { active: inherited, highestActedOn: 5, inherited: true }),
+				b: reply('b'),
+				c: reply('c'),
+			})
+		);
+		assert.deepStrictEqual(plan.stale, { step: 'survey', currentGeneration: 5, nodes: ['a'] });
+	});
+
+	it('the read-only initiator row is never counted: nothing writes it, so it cannot block the transition', () => {
+		const plan = planSurvey('db', homes, homes, 2, replies({ a: reply('a'), b: reply('b'), c: reply('c') }), {
+			node: 'z',
+			reply: reply('z', { highestActedOn: 9 }),
+		});
+		assert.strictEqual(plan.action, 'proceed');
+		assert.strictEqual(plan.generation, 2);
+	});
+
+	it('an unnumbered call is never stale: it opens the next generation over what it finds, as before', () => {
+		const plan = planSurvey('db', homes, homes, undefined, servingRemoval({ c: reply('c') }));
+		assert.strictEqual(plan.action, 'proceed');
+		assert.strictEqual(plan.generation, 4);
 	});
 });
 
@@ -546,7 +641,7 @@ describe('planActivation: only a proof on every freshly staged node skips the in
  * Peers as the orchestrator sees them: each holds a row driven by the same pure planners the real
  * per-node operations use, answers with an injectable drain result, and can be made to fail a hop.
  */
-function fakeCluster(rowsByNode, { quiesced = {}, fail = {}, hang = [], self, legacy = [] } = {}) {
+function fakeCluster(rowsByNode, { quiesced = {}, fail = {}, hang = [], self, legacy = [], before = {} } = {}) {
 	const rows = new Map(Object.entries(rowsByNode));
 	const calls = [];
 	const stages = [];
@@ -558,6 +653,7 @@ function fakeCluster(rowsByNode, { quiesced = {}, fail = {}, hang = [], self, le
 			self: () => self,
 			async send(node, operation) {
 				calls.push(`${operation.action}:${node}`);
+				before[`${operation.action}:${node}`]?.(rows);
 				const failure = fail[`${operation.action}:${node}`];
 				if (failure) throw new Error(failure);
 				if (hang.includes(`${operation.action}:${node}`)) return new Promise(() => {});
@@ -764,6 +860,77 @@ describe('applyHomes over fake peers', function () {
 			/positive integer/
 		);
 		assert.deepStrictEqual(cluster.calls, []);
+	});
+});
+
+describe('applyHomes: a call that names its generation reports a hop refusal from a node that passed it as stale', function () {
+	// Every activation after a fresh stage waits out MIN_DRAIN_BACKSTOP_MS (2s by default).
+	this.timeout(30_000);
+	const homes = ['a', 'b', 'c'];
+	const otherMap = ['a', 'b'];
+	/** Another transition stages generation 2 over `nodes` without c. */
+	const overtake =
+		(...nodes) =>
+		(rows) => {
+			for (const node of nodes)
+				rows.set(node, planStage(rows.get(node), 'db', 2, otherMap, digestOf(2, otherMap), T, homes).row);
+		};
+
+	it('a delayed numbered call refused at survey sends no stage', async () => {
+		const cluster = fakeCluster({ ...activeCluster(otherMap), c: undefined });
+		const error = await refused(applyHomes({ database: 'db', homes, generation: 1 }, cluster.peers));
+		assert.strictEqual(error.statusCode, 409);
+		assert.strictEqual(error.http_resp_msg.outcome, 'refused');
+		assert.deepStrictEqual(error.http_resp_msg.stale, { step: 'survey', currentGeneration: 1, nodes: otherMap });
+		assert.deepStrictEqual(cluster.calls.sort(), ['survey:a', 'survey:b', 'survey:c']);
+	});
+
+	it('a node passed between survey and stage makes the stage stale, and the reason does not say to re-run', async () => {
+		const cluster = fakeCluster({ a: undefined, b: undefined, c: undefined }, { before: { 'stage:b': overtake('b') } });
+		const error = await refused(applyHomes({ database: 'db', homes, generation: 2 }, cluster.peers));
+		const body = error.http_resp_msg;
+		assert.strictEqual(error.statusCode, 503, 'a and c may have staged, so this is not the nothing-written refusal');
+		assert.strictEqual(body.outcome, 'incomplete');
+		assert.deepStrictEqual(body.stale, { step: 'stage', currentGeneration: 2, nodes: ['b'] });
+		assert.match(body.error, /^generation 2 is stale: b already acted on generation 2/);
+		assert.doesNotMatch(body.error, /Re-run this call/);
+		assert.strictEqual(body.nodes.b.stage.action, 'failed');
+		assert.ok(
+			cluster.calls.includes('survey:b') && cluster.calls.lastIndexOf('survey:b') > cluster.calls.indexOf('stage:b')
+		);
+		assert.ok(!cluster.calls.some((call) => call.startsWith('activate:')));
+	});
+
+	it('homes another transition restaged before this call activated make the activation stale', async () => {
+		const cluster = fakeCluster(
+			{ a: undefined, b: undefined, c: undefined },
+			{ before: { 'activate:a': overtake('a', 'b', 'c') } }
+		);
+		const error = await refused(applyHomes({ database: 'db', homes, generation: 1 }, cluster.peers));
+		const body = error.http_resp_msg;
+		assert.strictEqual(error.statusCode, 503);
+		assert.strictEqual(body.outcome, 'incomplete');
+		assert.deepStrictEqual(body.stale, { step: 'activate', currentGeneration: 2, nodes: homes });
+		assert.match(body.error, /this call will not complete/);
+		for (const node of homes)
+			assert.strictEqual(cluster.rows.get(node).staged.generation, 2, 'the newer map is untouched');
+	});
+
+	it('an unnumbered call that loses the same race keeps the plain retry, since a re-run plans again', async () => {
+		const cluster = fakeCluster({ a: undefined, b: undefined, c: undefined }, { before: { 'stage:b': overtake('b') } });
+		const error = await refused(applyHomes({ database: 'db', homes }, cluster.peers));
+		assert.strictEqual(error.http_resp_msg.stale, undefined);
+		assert.match(error.http_resp_msg.error, /Re-run this call/);
+	});
+
+	it('a numbered hop that fails for another reason is not stale', async () => {
+		const cluster = fakeCluster(
+			{ a: undefined, b: undefined, c: undefined },
+			{ fail: { 'stage:b': 'socket hang up' } }
+		);
+		const error = await refused(applyHomes({ database: 'db', homes, generation: 1 }, cluster.peers));
+		assert.strictEqual(error.http_resp_msg.stale, undefined);
+		assert.match(error.http_resp_msg.error, /Re-run this call/);
 	});
 });
 

@@ -481,6 +481,8 @@ Cluster record locks are off unless you turn them on. While they are off, a clus
    - `incomplete`: a node did not finish staging or activating, so some nodes refuse locks. Repeat the same call.
    - `staged`: every node stopped granting, but one could not prove it holds no locks. Wait `retryAfterMs`, then repeat the call with the `generation` it returned and `"drained": true`.
 
+   <VersionBadge version="v5.5.0" /> Without `generation`, the call opens the next generation over whatever map it finds, so a call sent before a membership change and delivered after it applies its older list. To make a call refuse itself once the map has moved on, pass `generation`: one past the highest generation you read. `record_lock_propose_homes` returns that number as `generation`; ask every node you list in `quiesce` and take the highest. If a named node has already acted on that generation or a later one with a different map, the call does not apply its list, and the answer carries `stale`: the `step` that found it (`survey`, `stage` or `activate`), `currentGeneration` (the highest generation those nodes reported) and the `nodes`. Do not repeat a stale call; read the map again and send a new one. A stale answer at `survey` is a `409` with outcome `refused`, and nothing was written. At `stage` or `activate` it is a `503` with outcome `incomplete`, because other nodes may already have staged it.
+
 Between the two steps, a cluster `lock()` and a conditional write wait up to 10 seconds within their timeout and then answer `503`, so apply the map right after the restarts.
 
 The home map changes only when an operator applies a new one, so apply one after membership changes:
