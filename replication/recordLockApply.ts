@@ -201,7 +201,7 @@ function staleOver(replies: Iterable<[string, SurveyReply]>, generation: number,
 }
 
 function staleReason(generation: number, stale: { currentGeneration: number; nodes: string[] }): string {
-	return `generation ${generation} is stale: ${stale.nodes.join(', ')} already acted on generation ${stale.currentGeneration}, so it can never stage or activate there`;
+	return `generation ${generation} is stale: ${stale.nodes.join(', ')} already acted on generation ${stale.currentGeneration}, so no call naming it can stage or activate there`;
 }
 
 function sameSet(a: string[], b: string[]): boolean {
@@ -601,13 +601,40 @@ async function forEachNode(nodes: string[], task: (node: string) => Promise<void
 
 /** One apply at a time per row key on this worker; the per-node planners keep a concurrent apply elsewhere safe. */
 const applyQueues = new Map<string, Promise<unknown>>();
+const RESURVEY_MS = 3_000;
+const MIN_RESURVEY_HOP_MS = 100;
+
+/** A hop refusal reaches the coordinator as a message, so the refusing nodes are surveyed again. */
+async function staleAfterHop(
+	step: 'stage' | 'activate',
+	live: string[],
+	report: ApplyReport,
+	survey: (node: string, ms: number) => Promise<SurveyReply | { error: string }>,
+	{ generation, digest }: { generation: number; digest: string },
+	hopMs: number
+): Promise<StaleReport | undefined> {
+	const now: [string, SurveyReply][] = [];
+	const budget = Math.min(RESURVEY_MS, hopMs);
+	const deadline = performance.now() + budget;
+	await forEachNode(
+		live.filter((node) => report.nodes[node][step]?.action === 'failed'),
+		async (node) => {
+			// A hop timer can fire just short of the deadline; a survey with no time left only adds an RPC.
+			const remaining = Math.floor(deadline - performance.now());
+			if (remaining < Math.min(MIN_RESURVEY_HOP_MS, budget)) return;
+			const reply = await survey(node, remaining);
+			if (!('error' in reply) && reply.node === node) now.push([node, reply]);
+		}
+	);
+	const stale = staleOver(now, generation, digest);
+	return stale && { step, ...stale };
+}
 
 const FAIL_BEFORE_ACTIVATE = process.env.HARPER_TEST_RECORD_LOCK_APPLY_FAIL_BEFORE_ACTIVATE === '1';
 /** Test-only: pauses an apply this node coordinates before one step, so a test can race another call against it. */
 const HOLD_FILE = process.env.HARPER_TEST_RECORD_LOCK_APPLY_HOLD_FILE;
 const HOLD_BEFORE = process.env.HARPER_TEST_RECORD_LOCK_APPLY_HOLD_BEFORE ?? 'activate';
 const MAX_OPERATOR_LENGTH = 512;
-const RESURVEY_MS = 3_000;
 
 async function holdForTest(file: string, step: 'stage' | 'activate'): Promise<void> {
 	if (HOLD_BEFORE !== step) return;
@@ -746,13 +773,16 @@ async function runApply(
 		report.reason = reason;
 		throw new ApplyRefusedError(report, status);
 	};
-	if (explicit.size > MAX_EXPLICIT_DATABASES) return refuse(tooManyExplicit(), 409);
 	const planFor = (generation: number | undefined) =>
 		planSurvey(database, homes, quiesce, generation, replies, observer, fenced, isDefault ? [...explicit] : undefined);
 	const unmarked = (nodes: Iterable<string>) => unmarkedOn(nodes, explicit, (node) => replies.get(node));
 	let plan = planFor(request.generation);
+	if (plan.action === 'refuse' && plan.stale) {
+		report.stale = plan.stale;
+		return refuse(plan.reason, plan.status);
+	}
+	if (explicit.size > MAX_EXPLICIT_DATABASES) return refuse(tooManyExplicit(), 409);
 	if (plan.action === 'refuse') {
-		if (plan.stale) report.stale = plan.stale;
 		return refuse(
 			isDefault && plan.status === 503
 				? `${plan.reason}; a node that predates the default home map refuses a default: true transition`
@@ -775,20 +805,6 @@ async function runApply(
 	const { generation, digest } = plan;
 	report.generation = generation;
 	report.digest = digest;
-	// A hop refusal reaches here as a message, so ask the refusing nodes what they hold now.
-	const staleAfter = async (step: 'stage' | 'activate'): Promise<StaleReport | undefined> => {
-		const refusing = live.filter((node) => report.nodes[node][step]?.action === 'failed');
-		const now: [string, SurveyReply][] = [];
-		const deadline = Date.now() + Math.min(RESURVEY_MS, timeouts.hopMs);
-		await forEachNode(refusing, async (node) => {
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) return;
-			const reply = await survey(node, remaining);
-			if (!('error' in reply) && reply.node === node) now.push([node, reply]);
-		});
-		const stale = staleOver(now, generation, digest);
-		return stale && { step, ...stale };
-	};
 
 	let failed = false;
 	const stage: TransitionOperation = {
@@ -832,7 +848,10 @@ async function runApply(
 	});
 	if (failed) {
 		report.outcome = 'incomplete';
-		const stale = request.generation === undefined ? undefined : await staleAfter('stage');
+		const stale =
+			request.generation === undefined
+				? undefined
+				: await staleAfterHop('stage', live, report, survey, { generation, digest }, timeouts.hopMs);
 		if (stale) report.stale = stale;
 		report.reason = stale
 			? `${staleReason(generation, stale)}; nothing was activated. Read the current home map and send a new call`
@@ -895,7 +914,10 @@ async function runApply(
 	});
 	if (failed) {
 		report.outcome = 'incomplete';
-		const stale = request.generation === undefined ? undefined : await staleAfter('activate');
+		const stale =
+			request.generation === undefined
+				? undefined
+				: await staleAfterHop('activate', live, report, survey, { generation, digest }, timeouts.hopMs);
 		if (stale) report.stale = stale;
 		report.reason = stale
 			? `${staleReason(generation, stale)}; it may have activated on some nodes before that, and a retry cannot complete. Read the current home map and send a new call`

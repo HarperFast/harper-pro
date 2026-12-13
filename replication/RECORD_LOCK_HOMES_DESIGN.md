@@ -442,17 +442,20 @@ change and delivered after it applies its older list. A call that names `generat
 observed floor plus one — cannot: `planStage` refuses G on a row whose floor reached G with another
 digest, and `planActivate` refuses anything but the staged `(G, digest)`, both under the row lock, on
 every version. Floors never fall, so such a call can never complete. `overtakenAt`
-(`recordLockApply.ts`) names exactly those rows, so the `stale` answer never disagrees with what
-refused: the survey checks it ahead of its other refusals (a stale call's unreachable or unlisted
-node is usually the change that made it stale; a `default: true` call's unlisted-node check runs before
-any survey, and its database-cap check before this one), and a failed stage or activate re-surveys the
-refusing nodes, since a hop error crosses the wire as text. That re-survey is best-effort evidence: one
-deadline (`RESURVEY_MS`) bounds it, so a refusing node that does not answer in time leaves `stale` out,
-and an activation can be refused, and reported stale, after every home already activated it. The initiator's own row is not counted: nothing
-writes it, so it cannot refuse G. After a hop the outcome stays `incomplete` and 503, because some
-nodes may have staged; only the survey's `stale` means nothing was written. An unnumbered call is
-never classified: re-planning is its contract. The fence is on generations, not membership: a
-removal that applies no generation leaves an older numbered call that names the removed node valid.
+(`recordLockApply.ts`) names exactly those rows, so the survey's `stale` never disagrees with what a
+stage would refuse. The survey checks it ahead of its other refusals, since a stale call's unreachable
+or unlisted node is usually the change that made it stale; only a `default: true` call's
+unlisted-node check, which needs no survey, runs before it. The initiator's own row is not counted:
+nothing writes it, so it cannot refuse G.
+
+A failed stage or activate reaches the coordinator as text, so `staleAfterHop` surveys the refusing
+nodes again. That is best-effort evidence of the state now, not of why the hop failed: one deadline
+(`RESURVEY_MS`, measured on the monotonic clock) bounds it and no survey starts after it, so a node
+that does not answer in time leaves `stale` out, and an activation can be reported stale after every
+home already activated it. The outcome stays `incomplete` and 503, because some nodes may have
+staged; only the survey's `stale` means nothing was written. An unnumbered call is never classified:
+re-planning is its contract. The fence is on generations, not membership: a removal that applies no
+generation leaves an older numbered call that names the removed node valid.
 
 ### Fenced nodes (harper-pro#973)
 
