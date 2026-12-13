@@ -7,6 +7,7 @@ import '#src/replication/recordLockTransport';
 import { server } from '#src/core/server/Server';
 import {
 	ApplyRefusedError,
+	HOP_CONCURRENCY,
 	applyHomes,
 	executeTransition,
 	executeTransitionLocally,
@@ -914,7 +915,7 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 		assert.strictEqual(error.statusCode, 503);
 		assert.strictEqual(body.outcome, 'incomplete');
 		assert.deepStrictEqual(body.stale, { step: 'activate', currentGeneration: 2, nodes: homes });
-		assert.match(body.error, /this call will not complete/);
+		assert.match(body.error, /a retry cannot complete/);
 		for (const node of homes)
 			assert.strictEqual(cluster.rows.get(node).staged.generation, 2, 'the newer map is untouched');
 	});
@@ -939,6 +940,27 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 		assert.ok(Date.now() - started < 10_000, `answered after ${Date.now() - started}ms`);
 		assert.strictEqual(error.http_resp_msg.outcome, 'incomplete');
 		assert.strictEqual(error.http_resp_msg.stale, undefined, 'no evidence arrived, so it is not called stale');
+	});
+
+	it('sends no re-survey once the bound has passed, however many nodes refused', async () => {
+		const many = Array.from({ length: HOP_CONCURRENCY + 1 }, (_, index) => `n${String(index).padStart(2, '0')}`);
+		const hang = [];
+		const cluster = fakeCluster(Object.fromEntries(many.map((node) => [node, undefined])), {
+			hang,
+			before: Object.fromEntries(many.map((node) => [`stage:${node}`, () => hang.push(`survey:${node}`)])),
+			fail: Object.fromEntries(many.map((node) => [`stage:${node}`, 'socket hang up'])),
+		});
+		await refused(
+			applyHomes({ database: 'db', homes: many, generation: 1 }, cluster.peers, { hopMs: 4_000, stageMs: 4_000 })
+		);
+		const resurveys = () =>
+			cluster.calls
+				.slice(cluster.calls.lastIndexOf(`stage:${many.at(-1)}`))
+				.filter((call) => call.startsWith('survey:'));
+		assert.strictEqual(resurveys().length, HOP_CONCURRENCY);
+		// Each parked survey times out at its own hop deadline; a lane that outlived the bound would then start the next one.
+		await delay(1_500);
+		assert.strictEqual(resurveys().length, HOP_CONCURRENCY, 'no lane starts a survey after the answer');
 	});
 
 	it('a numbered hop that fails for another reason is not stale', async () => {

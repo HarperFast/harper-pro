@@ -416,7 +416,8 @@ lease, and a database nothing has locked has no coordinator to attest from at al
 request never holds for the interval.
 
 **Retry contract.** The same call, unchanged (plus `generation` and `drained: true` after a wait), is
-safe to repeat from any state this operation can leave behind, and completes the transition:
+safe to repeat from any state this operation can leave behind, and completes the transition unless
+another transition overtook it (`stale`), which no retry can complete:
 
 | State after an interrupted call        | What the retry does                                                                                                                                                                                                                                                                                                                                        |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -443,9 +444,11 @@ digest, and `planActivate` refuses anything but the staged `(G, digest)`, both u
 every version. Floors never fall, so such a call can never complete. `overtakenAt`
 (`recordLockApply.ts`) names exactly those rows, so the `stale` answer never disagrees with what
 refused: the survey checks it ahead of its other refusals (a stale call's unreachable or unlisted
-node is usually the change that made it stale; a `default: true` call's unlisted-node and database-cap
-checks run before any survey), and a failed stage or activate re-surveys the refusing nodes, within
-`RESURVEY_MS`, since a hop error crosses the wire as text. The initiator's own row is not counted: nothing
+node is usually the change that made it stale; a `default: true` call's unlisted-node check runs before
+any survey, and its database-cap check before this one), and a failed stage or activate re-surveys the
+refusing nodes, since a hop error crosses the wire as text. That re-survey is best-effort evidence: one
+deadline (`RESURVEY_MS`) bounds it, so a refusing node that does not answer in time leaves `stale` out,
+and an activation can be refused, and reported stale, after every home already activated it. The initiator's own row is not counted: nothing
 writes it, so it cannot refuse G. After a hop the outcome stays `incomplete` and 503, because some
 nodes may have staged; only the survey's `stale` means nothing was written. An unnumbered call is
 never classified: re-planning is its contract. The fence is on generations, not membership: a

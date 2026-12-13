@@ -153,7 +153,7 @@ export class ApplyRefusedError extends Error {
 	}
 }
 
-export interface StaleReport {
+interface StaleReport {
 	step: 'survey' | 'stage' | 'activate';
 	/** The highest generation the overtaken nodes reported: a lower bound on the cluster's current one. */
 	currentGeneration: number;
@@ -575,11 +575,9 @@ const applySchema = Joi.object({
 	drained: Joi.boolean().optional(),
 	fenced: Joi.array().optional(),
 	// Unknown fields are ignored, so a sender expecting this one to fence the call would re-plan over a newer map.
-	basisGeneration: Joi.any()
-		.forbidden()
-		.messages({
-			'any.unknown': 'basisGeneration is not a field: pin generation instead, one past the generation you read',
-		}),
+	basisGeneration: Joi.any().forbidden().messages({
+		'any.unknown': 'basisGeneration is not a field: pin generation instead, one past the generation you read',
+	}),
 });
 
 function hopError(error: unknown): string {
@@ -611,12 +609,12 @@ const HOLD_BEFORE = process.env.HARPER_TEST_RECORD_LOCK_APPLY_HOLD_BEFORE ?? 'ac
 const MAX_OPERATOR_LENGTH = 512;
 const RESURVEY_MS = 3_000;
 
-async function holdForTest(step: 'stage' | 'activate'): Promise<void> {
-	if (!HOLD_FILE || HOLD_BEFORE !== step) return;
-	writeFileSync(`${HOLD_FILE}.arrived`, '');
+async function holdForTest(file: string, step: 'stage' | 'activate'): Promise<void> {
+	if (HOLD_BEFORE !== step) return;
+	writeFileSync(`${file}.arrived`, '');
 	const until = Date.now() + 120_000;
-	while (!existsSync(HOLD_FILE)) {
-		if (Date.now() > until) throw new Error(`test hold before ${step}: ${HOLD_FILE} never appeared`);
+	while (!existsSync(file)) {
+		if (Date.now() > until) throw new Error(`test hold before ${step}: ${file} never appeared`);
 		await delay(50);
 	}
 }
@@ -707,9 +705,9 @@ async function runApply(
 	const stageMs = isDefault ? (timeouts.defaultMs ?? timeouts.stageMs) : timeouts.stageMs;
 	const hop = (node: string, operation: TransitionOperation, ms: number) =>
 		withHopDeadline(peers.send(node, operation, ms), ms, `${node} ${operation.action}`);
-	const survey = async (node: string): Promise<SurveyReply | { error: string }> => {
+	const survey = async (node: string, ms = timeouts.hopMs): Promise<SurveyReply | { error: string }> => {
 		try {
-			const reply = await hop(node, { operation: TRANSITION_OPERATION, ...target, action: 'survey' }, timeouts.hopMs);
+			const reply = await hop(node, { operation: TRANSITION_OPERATION, ...target, action: 'survey' }, ms);
 			return isSurveyReply(reply)
 				? reply
 				: { error: `malformed survey reply: ${JSON.stringify(reply)?.slice(0, 200)}` };
@@ -777,21 +775,17 @@ async function runApply(
 	const { generation, digest } = plan;
 	report.generation = generation;
 	report.digest = digest;
-	// A hop refusal reaches here as a message, so ask the refusing nodes what they hold now. A node that hung
-	// on the hop may hang again: answer with whatever evidence arrived in time.
+	// A hop refusal reaches here as a message, so ask the refusing nodes what they hold now.
 	const staleAfter = async (step: 'stage' | 'activate'): Promise<StaleReport | undefined> => {
-		if (request.generation === undefined) return undefined;
 		const refusing = live.filter((node) => report.nodes[node][step]?.action === 'failed');
 		const now: [string, SurveyReply][] = [];
-		const answered = new AbortController();
-		await Promise.race([
-			forEachNode(refusing, async (node) => {
-				const reply = await survey(node);
-				if (!('error' in reply) && reply.node === node) now.push([node, reply]);
-			}),
-			delay(Math.min(RESURVEY_MS, timeouts.hopMs), undefined, { signal: answered.signal }).catch(() => {}),
-		]);
-		answered.abort();
+		const deadline = Date.now() + Math.min(RESURVEY_MS, timeouts.hopMs);
+		await forEachNode(refusing, async (node) => {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return;
+			const reply = await survey(node, remaining);
+			if (!('error' in reply) && reply.node === node) now.push([node, reply]);
+		});
 		const stale = staleOver(now, generation, digest);
 		return stale && { step, ...stale };
 	};
@@ -808,7 +802,7 @@ async function runApply(
 	};
 	if (isDefault) stage.explicit = validateExplicit([...explicit]);
 	if (fence) Object.assign(stage, { fenced, operator: fence.operator });
-	await holdForTest('stage');
+	if (HOLD_FILE) await holdForTest(HOLD_FILE, 'stage');
 	await forEachNode(live, async (node) => {
 		const entry = report.nodes[node];
 		if (plan.alreadyActive.has(node)) {
@@ -838,7 +832,7 @@ async function runApply(
 	});
 	if (failed) {
 		report.outcome = 'incomplete';
-		const stale = await staleAfter('stage');
+		const stale = request.generation === undefined ? undefined : await staleAfter('stage');
 		if (stale) report.stale = stale;
 		report.reason = stale
 			? `${staleReason(generation, stale)}; nothing was activated. Read the current home map and send a new call`
@@ -854,7 +848,7 @@ async function runApply(
 				: `a database took a map of its own on a node while this call staged, after ${lateUnmarked.join(', ')} activated; nothing was activated. Re-run this call`;
 		throw new ApplyRefusedError(report, 409);
 	}
-	await holdForTest('activate');
+	if (HOLD_FILE) await holdForTest(HOLD_FILE, 'activate');
 	if (FAIL_BEFORE_ACTIVATE) {
 		report.outcome = 'incomplete';
 		report.reason = 'injected failure between stage and activate (HARPER_TEST_RECORD_LOCK_APPLY_FAIL_BEFORE_ACTIVATE)';
@@ -901,10 +895,10 @@ async function runApply(
 	});
 	if (failed) {
 		report.outcome = 'incomplete';
-		const stale = await staleAfter('activate');
+		const stale = request.generation === undefined ? undefined : await staleAfter('activate');
 		if (stale) report.stale = stale;
 		report.reason = stale
-			? `${staleReason(generation, stale)}; it may have activated on some nodes before that, but this call will not complete. Read the current home map and send a new call`
+			? `${staleReason(generation, stale)}; it may have activated on some nodes before that, and a retry cannot complete. Read the current home map and send a new call`
 			: 'activation did not complete on every node in homes. Re-run this call';
 		throw new ApplyRefusedError(report, 503);
 	}
