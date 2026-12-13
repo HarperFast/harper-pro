@@ -201,7 +201,7 @@ function staleOver(replies: Iterable<[string, SurveyReply]>, generation: number,
 }
 
 function staleReason(generation: number, stale: { currentGeneration: number; nodes: string[] }): string {
-	return `generation ${generation} is stale: ${stale.nodes.join(', ')} already acted on generation ${stale.currentGeneration}, so no call naming it can stage or activate there`;
+	return `generation ${generation} is stale: ${stale.nodes.join(', ')} already acted on it with another map, or on a later generation (up to ${stale.currentGeneration}), so no call naming it can stage or activate there`;
 }
 
 function sameSet(a: string[], b: string[]): boolean {
@@ -234,13 +234,7 @@ export function planSurvey(
 	const unrecorded: string[] = [];
 	const activeStates = new Map<string, string[]>();
 	const rows = new Map<string, SurveyReply>();
-	if (observer) {
-		if ('error' in observer.reply)
-			return {
-				action: 'refuse',
-				status: 503,
-				reason: `${observer.node} could not read its own row: ${observer.reply.error}`,
-			};
+	if (observer && !('error' in observer.reply)) {
 		for (const member of ringMembers(observer.reply))
 			if (!quiesce.includes(member)) unlisted.push(`${member} (in ${observer.node}'s ring, the node taking this call)`);
 	}
@@ -275,6 +269,12 @@ export function planSurvey(
 				stale: { step: 'survey', ...stale },
 			};
 	}
+	if (observer && 'error' in observer.reply)
+		return {
+			action: 'refuse',
+			status: 503,
+			reason: `${observer.node} could not read its own row: ${observer.reply.error}`,
+		};
 	if (unreachable.length > 0)
 		return { action: 'refuse', status: 503, reason: `not every named node answered: ${unreachable.join(', ')}` };
 	if (misnamed.length > 0)
@@ -604,7 +604,7 @@ const applyQueues = new Map<string, Promise<unknown>>();
 const RESURVEY_MS = 3_000;
 const MIN_RESURVEY_HOP_MS = 100;
 
-/** A hop refusal reaches the coordinator as a message, so the refusing nodes are surveyed again. */
+/** A hop refusal reaches the coordinator as a message. */
 async function staleAfterHop(
 	step: 'stage' | 'activate',
 	live: string[],
@@ -621,9 +621,9 @@ async function staleAfterHop(
 		async (node) => {
 			// A hop timer can fire just short of the deadline; a survey with no time left only adds an RPC.
 			const remaining = Math.floor(deadline - performance.now());
-			if (remaining < Math.min(MIN_RESURVEY_HOP_MS, budget)) return;
+			if (remaining < Math.min(MIN_RESURVEY_HOP_MS, budget / 2)) return;
 			const reply = await survey(node, remaining);
-			if (!('error' in reply) && reply.node === node) now.push([node, reply]);
+			if (performance.now() < deadline && !('error' in reply) && reply.node === node) now.push([node, reply]);
 		}
 	);
 	const stale = staleOver(now, generation, digest);

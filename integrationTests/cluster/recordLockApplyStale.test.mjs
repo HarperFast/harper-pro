@@ -1,7 +1,3 @@
-/**
- * The first node holds an apply it coordinates before activating, the third before staging, until the
- * test writes that hold's release file.
- */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';

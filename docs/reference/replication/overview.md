@@ -478,7 +478,7 @@ Cluster record locks are off unless you turn them on. While they are off, a clus
    `record_lock_propose_homes` with `{"database": "data"}` returns the list this node sees, which you can pass straight in. The call answers `outcome: "activated"` once every named node has the map. The other outcomes fail closed:
 
    - `refused`: nothing was written, for example because a named node did not answer. Fix the cause and repeat the call, unless the answer carries `stale` (below).
-   - `incomplete`: a node did not finish staging or activating, so some nodes refuse locks. Repeat the same call, unless the answer carries `stale`.
+   - `incomplete`: a node did not finish staging or activating, so some nodes refuse locks. Repeat the same call, unless the answer carries `stale` (a call without `generation` plans again: see below).
    - `staged`: every node stopped granting, but one could not prove it holds no locks. Wait `retryAfterMs`, then repeat the call with the `generation` it returned and `"drained": true`.
 
    A call without `generation` plans again when repeated, over whatever map it then finds. If the map may have changed since you built it, read the map again instead of resending it.
@@ -486,7 +486,7 @@ Cluster record locks are off unless you turn them on. While they are off, a clus
    <VersionBadge version="v5.5.0" /> Without `generation`, the call opens the next generation over whatever map it finds, so a call built from an older map and delivered late applies its older list. To make a call refuse itself once the map has moved on, pass `generation`: one past the highest generation you read. `record_lock_propose_homes` returns that number as `generation`; ask every node you list in `quiesce` and take the highest. If a named node has already acted on that generation or a later one with a different map, the answer carries `stale`: the `step` that found it (`survey`, `stage` or `activate`), `currentGeneration` (the highest generation those nodes reported) and the `nodes`. Read the map again and send a new call. Repeating a stale call is harmless but cannot succeed: the survey refuses it again.
 
    - At `survey`, `stale` is a `409` with outcome `refused`, and nothing was written. For a call that names `generation`, it comes before the survey's other refusals. A `default: true` call checks that `quiesce` names every node it knows before any survey, so that refusal comes first.
-   - At `stage` or `activate`, `stale` is a `503` with outcome `incomplete`: the call was overtaken after it started, so it may have staged, or even activated, on some or all nodes first. A refusing node that cannot be asked again within a few seconds leaves `stale` out.
+   - At `stage` or `activate`, `stale` is a `503` with outcome `incomplete`: the call was overtaken after it started, so it may have staged, or even activated, on some or all nodes first. A refusing node that cannot be asked again within a few seconds is left out of `stale`, and if none can, `stale` is absent.
 
    A call taken by a node running an earlier version never carries `stale`.
 

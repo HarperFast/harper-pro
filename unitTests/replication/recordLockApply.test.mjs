@@ -301,7 +301,10 @@ describe('planSurvey: a call that names its generation is refused as stale once 
 		assert.strictEqual(unreachable.action, 'refuse');
 		assert.strictEqual(unreachable.status, 409);
 		assert.deepStrictEqual(unreachable.stale, { step: 'survey', currentGeneration: 3, nodes: ['a', 'b'] });
-		assert.match(unreachable.reason, /^generation 2 is stale: a, b already acted on generation 3/);
+		assert.match(
+			unreachable.reason,
+			/^generation 2 is stale: a, b already acted on it with another map, or on a later generation \(up to 3\)/
+		);
 		assert.match(unreachable.reason, /Nothing was written/);
 		const grown = state(4, ['a', 'b', 'd']);
 		const unlisted = planSurvey(
@@ -370,6 +373,15 @@ describe('planSurvey: a call that names its generation is refused as stale once 
 		});
 		assert.strictEqual(plan.action, 'proceed');
 		assert.strictEqual(plan.generation, 2);
+	});
+
+	it('an initiator that cannot read its own row does not hide that the call is stale', () => {
+		const plan = planSurvey('db', homes, homes, 2, servingRemoval({ c: reply('c') }), {
+			node: 'z',
+			reply: { error: 'store closed' },
+		});
+		assert.strictEqual(plan.status, 409);
+		assert.deepStrictEqual(plan.stale, { step: 'survey', currentGeneration: 3, nodes: ['a', 'b'] });
 	});
 
 	it('an unnumbered call is never stale: it opens the next generation over what it finds, as before', () => {
@@ -896,7 +908,10 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 		assert.strictEqual(error.statusCode, 503, 'a and c may have staged, so this is not the nothing-written refusal');
 		assert.strictEqual(body.outcome, 'incomplete');
 		assert.deepStrictEqual(body.stale, { step: 'stage', currentGeneration: 2, nodes: ['b'] });
-		assert.match(body.error, /^generation 2 is stale: b already acted on generation 2/);
+		assert.match(
+			body.error,
+			/^generation 2 is stale: b already acted on it with another map, or on a later generation \(up to 2\)/
+		);
 		assert.doesNotMatch(body.error, /Re-run this call/);
 		assert.strictEqual(body.nodes.b.stage.action, 'failed');
 		assert.ok(

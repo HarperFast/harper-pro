@@ -451,7 +451,7 @@ nothing writes it, so it cannot refuse G.
 A failed stage or activate reaches the coordinator as text, so `staleAfterHop` surveys the refusing
 nodes again. That is best-effort evidence of the state now, not of why the hop failed: one deadline
 (`RESURVEY_MS`, measured on the monotonic clock) bounds it and no survey starts after it, so a node
-that does not answer in time leaves `stale` out, and an activation can be reported stale after every
+that does not answer in time is left out of `stale` (absent when none answers), and an activation can be reported stale after every
 home already activated it. The outcome stays `incomplete` and 503, because some nodes may have
 staged; only the survey's `stale` means nothing was written. An unnumbered call is never classified:
 re-planning is its contract. The fence is on generations, not membership: a removal that applies no
