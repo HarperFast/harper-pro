@@ -181,7 +181,7 @@ function floorOf(reply: SurveyReply): number {
  * the rows `planStage` and `planActivate` refuse that generation on for its floor or digest, and floors
  * never fall, so a call pinned there cannot complete on that node.
  */
-export function overtakenAt(reply: SurveyReply, generation: number, digest: string): number | undefined {
+function overtakenAt(reply: SurveyReply, generation: number, digest: string): number | undefined {
 	const floor = floorOf(reply);
 	if (floor < generation) return undefined;
 	const own = (state?: RecordLockGenerationState) => state?.generation === generation && state.digest === digest;
@@ -574,6 +574,12 @@ const applySchema = Joi.object({
 	generation: Joi.number().optional(),
 	drained: Joi.boolean().optional(),
 	fenced: Joi.array().optional(),
+	// Unknown fields are ignored, so a sender expecting this one to fence the call would re-plan over a newer map.
+	basisGeneration: Joi.any()
+		.forbidden()
+		.messages({
+			'any.unknown': 'basisGeneration is not a field: pin generation instead, one past the generation you read',
+		}),
 });
 
 function hopError(error: unknown): string {
@@ -599,16 +605,20 @@ async function forEachNode(nodes: string[], task: (node: string) => Promise<void
 const applyQueues = new Map<string, Promise<unknown>>();
 
 const FAIL_BEFORE_ACTIVATE = process.env.HARPER_TEST_RECORD_LOCK_APPLY_FAIL_BEFORE_ACTIVATE === '1';
-/** Test-only: before the step `HOLD_BEFORE` names, an apply this node coordinates writes `<file>.arrived`, then waits at most 2 minutes for the file. */
+/** Test-only: pauses an apply this node coordinates before one step, so a test can race another call against it. */
 const HOLD_FILE = process.env.HARPER_TEST_RECORD_LOCK_APPLY_HOLD_FILE;
 const HOLD_BEFORE = process.env.HARPER_TEST_RECORD_LOCK_APPLY_HOLD_BEFORE ?? 'activate';
 const MAX_OPERATOR_LENGTH = 512;
+const RESURVEY_MS = 3_000;
 
 async function holdForTest(step: 'stage' | 'activate'): Promise<void> {
 	if (!HOLD_FILE || HOLD_BEFORE !== step) return;
 	writeFileSync(`${HOLD_FILE}.arrived`, '');
 	const until = Date.now() + 120_000;
-	while (!existsSync(HOLD_FILE) && Date.now() < until) await delay(50);
+	while (!existsSync(HOLD_FILE)) {
+		if (Date.now() > until) throw new Error(`test hold before ${step}: ${HOLD_FILE} never appeared`);
+		await delay(50);
+	}
 }
 
 export async function applyHomes(
@@ -767,15 +777,21 @@ async function runApply(
 	const { generation, digest } = plan;
 	report.generation = generation;
 	report.digest = digest;
-	// A hop refusal reaches here as a message, so ask the refusing nodes what they hold now.
+	// A hop refusal reaches here as a message, so ask the refusing nodes what they hold now. A node that hung
+	// on the hop may hang again: answer with whatever evidence arrived in time.
 	const staleAfter = async (step: 'stage' | 'activate'): Promise<StaleReport | undefined> => {
 		if (request.generation === undefined) return undefined;
 		const refusing = live.filter((node) => report.nodes[node][step]?.action === 'failed');
 		const now: [string, SurveyReply][] = [];
-		await forEachNode(refusing, async (node) => {
-			const reply = await survey(node);
-			if (!('error' in reply) && reply.node === node) now.push([node, reply]);
-		});
+		const answered = new AbortController();
+		await Promise.race([
+			forEachNode(refusing, async (node) => {
+				const reply = await survey(node);
+				if (!('error' in reply) && reply.node === node) now.push([node, reply]);
+			}),
+			delay(Math.min(RESURVEY_MS, timeouts.hopMs), undefined, { signal: answered.signal }).catch(() => {}),
+		]);
+		answered.abort();
 		const stale = staleOver(now, generation, digest);
 		return stale && { step, ...stale };
 	};
@@ -888,7 +904,7 @@ async function runApply(
 		const stale = await staleAfter('activate');
 		if (stale) report.stale = stale;
 		report.reason = stale
-			? `${staleReason(generation, stale)}; this call will not complete. Read the current home map and send a new call`
+			? `${staleReason(generation, stale)}; it may have activated on some nodes before that, but this call will not complete. Read the current home map and send a new call`
 			: 'activation did not complete on every node in homes. Re-run this call';
 		throw new ApplyRefusedError(report, 503);
 	}

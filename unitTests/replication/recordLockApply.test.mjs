@@ -859,6 +859,10 @@ describe('applyHomes over fake peers', function () {
 			applyHomes({ database: 'db', homes: ['a'], generation: 0 }, cluster.peers),
 			/positive integer/
 		);
+		await assert.rejects(
+			applyHomes({ database: 'db', homes: ['a'], basisGeneration: 1 }, cluster.peers),
+			/basisGeneration is not a field: pin generation instead/
+		);
 		assert.deepStrictEqual(cluster.calls, []);
 	});
 });
@@ -868,7 +872,6 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 	this.timeout(30_000);
 	const homes = ['a', 'b', 'c'];
 	const otherMap = ['a', 'b'];
-	/** Another transition stages generation 2 over `nodes` without c. */
 	const overtake =
 		(...nodes) =>
 		(rows) => {
@@ -921,6 +924,21 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 		const error = await refused(applyHomes({ database: 'db', homes }, cluster.peers));
 		assert.strictEqual(error.http_resp_msg.stale, undefined);
 		assert.match(error.http_resp_msg.error, /Re-run this call/);
+	});
+
+	it('a refusing node that hangs when asked again does not hold the answer past the re-survey bound', async () => {
+		const hang = [];
+		const cluster = fakeCluster(
+			{ a: undefined, b: undefined, c: undefined },
+			{ hang, before: { 'stage:b': () => hang.push('survey:b') }, fail: { 'stage:b': 'socket hang up' } }
+		);
+		const started = Date.now();
+		const error = await refused(
+			applyHomes({ database: 'db', homes, generation: 1 }, cluster.peers, { hopMs: 20_000, stageMs: 20_000 })
+		);
+		assert.ok(Date.now() - started < 10_000, `answered after ${Date.now() - started}ms`);
+		assert.strictEqual(error.http_resp_msg.outcome, 'incomplete');
+		assert.strictEqual(error.http_resp_msg.stale, undefined, 'no evidence arrived, so it is not called stale');
 	});
 
 	it('a numbered hop that fails for another reason is not stale', async () => {

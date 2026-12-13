@@ -1,8 +1,6 @@
 /**
- * `record_lock_apply_homes` with a pinned `generation` on three real nodes: an apply built before a
- * membership change refuses itself, with `stale` in its answer, instead of re-homing the removed node.
- * The first node holds an apply it coordinates before activating, the third before staging, each until
- * the test writes its release file; the second takes every other call.
+ * The first node holds an apply it coordinates before activating, the third before staging, until the
+ * test writes that hold's release file.
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -73,11 +71,9 @@ suite(
 		});
 
 		test('an apply overtaken while it waits to activate refuses at activation, and the newer map stays active', async () => {
-			// Built when the cluster stood at generation 1: add the third node.
 			const pending = applyHomes(nodes[0], { homes: names, generation: 2 });
 			await waitForFile(join(holds, 'activate.arrived'), 'the first apply to stage and wait before activating');
 			for (const node of nodes) assert.equal((await currentRow(node)).staged?.generation, 2);
-			// The removal of the third node, applied meanwhile through another node.
 			const removal = await apply(nodes[1], { homes: [first, second], quiesce: names });
 			assert.equal(removal.outcome, 'activated', JSON.stringify(removal));
 			assert.equal(removal.generation, 3);
@@ -115,10 +111,8 @@ suite(
 		});
 
 		test('an apply overtaken between its survey and its stage refuses at staging', async () => {
-			// Built at generation 4: remove the second node.
 			const pending = applyHomes(nodes[2], { homes: [first, third], quiesce: names, generation: 5 });
 			await waitForFile(join(holds, 'stage.arrived'), 'the apply to survey and wait before staging');
-			// Another change, removing the first node instead, wins the next generation.
 			const other = await apply(nodes[1], { homes: [second, third], quiesce: names });
 			assert.equal(other.outcome, 'activated', JSON.stringify(other));
 			assert.equal(other.generation, 5);
@@ -134,6 +128,15 @@ suite(
 				assert.deepEqual(row.active.homes, [second, third].sort());
 			}
 			await assertLocks(nodes.slice(1), 200, 'generation 5 serves locks');
+		});
+
+		test('re-applying the same homes at the next generation makes an older pinned call stale', async () => {
+			const same = await apply(nodes[1], { homes: [second, third], generation: 6 });
+			assert.equal(same.outcome, 'activated', JSON.stringify(same));
+			assert.equal(same.generation, 6);
+			const { status, body } = await applyHomes(nodes[1], { homes: names, generation: 6 });
+			assert.equal(status, 409, JSON.stringify(body));
+			assert.equal(body.stale?.currentGeneration, 6);
 		});
 	}
 );
