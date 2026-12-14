@@ -719,6 +719,22 @@ async function holdReportForTest(): Promise<void> {
 }
 
 /**
+ * Test-only: records whether this start asked `peer` for its own `database` writes, at the decision rather than at
+ * the report, so a test can tell "not asked" from "not reported yet". An ask is never overwritten by a later no.
+ */
+export function noteRecoveryDecisionForTest(database: string, peer: string, asked: boolean): void {
+	if (!REPORT_HOLD_DIRECTORY) return;
+	try {
+		writeFileSync(join(REPORT_HOLD_DIRECTORY, `asked-${database}-${peer}`), asked ? 'yes' : 'no', {
+			flag: asked ? 'w' : 'wx',
+		});
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== 'EEXIST')
+			logger.warn?.('[test] could not record an own-origin recovery decision', error);
+	}
+}
+
+/**
  * Called once every row `peer` returned has committed: make them durable, then record the report. Never
  * throws; on a failure the peer stays unreported and `retry` asks it again.
  */

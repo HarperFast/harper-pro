@@ -113,6 +113,27 @@ async function readCounters(node, ids) {
 	return values;
 }
 
+/** Each peer's `yes`/`no` from `noteRecoveryDecisionForTest`, once `peers` of them decided whether to ask for `database`. */
+async function recoveryDecisions(holdDir, database, peers) {
+	const prefix = `asked-${database}-`;
+	let names = [];
+	await waitForCondition(
+		async () => {
+			names = (await readdir(holdDir)).filter((name) => name.startsWith(prefix));
+			return names.length >= peers;
+		},
+		{
+			timeoutMs: 60_000,
+			pollMs: 200,
+			description: () =>
+				`A to decide whether to ask ${peers} peers for its ${database} writes: ${JSON.stringify(names)}`,
+		}
+	);
+	const decisions = {};
+	for (const name of names) decisions[name.slice(prefix.length)] = await readFile(join(holdDir, name), 'utf8');
+	return decisions;
+}
+
 suite('power loss on the origin: own replicated writes come back from peers', { timeout: 900_000 }, (ctx) => {
 	const contexts = [];
 	let snapshotDir;
@@ -362,7 +383,12 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 		await putCounter(nodeB, 'sentinel-after-crash', 1);
 		await waitForCounter([nodeA], 'sentinel-after-crash', 1);
 		await waitForCounter([nodeB], lockKey, 5);
-		assert.equal(existsSync(join(holdDir, 'held')), false, 'A asked a peer for its own writes after a process restart');
+		// only DB's recovery was awaited before the crash: a peer that never reported for system is rightly asked again
+		const decisions = await recoveryDecisions(holdDir, DB, 2);
+		assert.ok(
+			Object.values(decisions).every((asked) => asked === 'no'),
+			`A asked a peer for its own ${DB} writes after a process restart: ${JSON.stringify(decisions)}`
+		);
 	});
 
 	test('a recorded transaction-log sync failure makes the next start on the same boot recover', async (t) => {
@@ -378,6 +404,11 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 			description: `B to return A's writes after the recorded sync failure (A's report parked in ${holdDir})`,
 		});
 		assert.equal(existsSync(marker), false, 'the marker is cleared once the recovery epoch is durable');
+		const decisions = await recoveryDecisions(holdDir, DB, 2);
+		assert.ok(
+			Object.values(decisions).every((asked) => asked === 'yes'),
+			`the new epoch did not ask every peer for A's ${DB} writes: ${JSON.stringify(decisions)}`
+		);
 		const refused = await call(nodeA, 'LockedIncrement/', { id: lockKey, timeout: 3_000 });
 		assert.equal(
 			refused.status,
