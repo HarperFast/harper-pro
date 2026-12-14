@@ -713,6 +713,7 @@ async function holdReportForTest(database: string): Promise<void> {
 	if (!REPORT_HOLD_DIRECTORY) return;
 	const release = join(REPORT_HOLD_DIRECTORY, 'release');
 	if (existsSync(release)) return;
+	writeFileSync(join(REPORT_HOLD_DIRECTORY, `held-${encodeURIComponent(database)}`), String(Date.now()));
 	writeFileSync(join(REPORT_HOLD_DIRECTORY, 'held'), String(Date.now()));
 	logger.warn?.(`[test] holding own-origin recovery reports for ${database} until ${release} exists`);
 	while (!existsSync(release)) await delay(50);
@@ -720,14 +721,14 @@ async function holdReportForTest(database: string): Promise<void> {
 
 /**
  * Test-only: records the decision itself, so a test can tell "not asked" from "not reported yet". Empty files named by
- * the decision appear whole to a reader; a peer with any `.yes` was asked.
+ * the decision appear whole to a reader.
  */
 export function noteRecoveryDecisionForTest(database: string, peer: string, asked: boolean): void {
 	if (!REPORT_HOLD_DIRECTORY) return;
 	try {
-		const directory = join(REPORT_HOLD_DIRECTORY, `asked-${database}`);
+		const directory = join(REPORT_HOLD_DIRECTORY, 'asked', encodeURIComponent(database));
 		mkdirSync(directory, { recursive: true });
-		writeFileSync(join(directory, `${peer}.${asked ? 'yes' : 'no'}`), '', { flag: 'wx' });
+		writeFileSync(join(directory, `${encodeURIComponent(peer)}.${asked ? 'yes' : 'no'}`), '', { flag: 'wx' });
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== 'EEXIST')
 			logger.warn?.('[test] could not record an own-origin recovery decision', error);
