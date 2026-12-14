@@ -713,8 +713,13 @@ async function holdReportForTest(database: string): Promise<void> {
 	if (!REPORT_HOLD_DIRECTORY) return;
 	const release = join(REPORT_HOLD_DIRECTORY, 'release');
 	if (existsSync(release)) return;
-	writeFileSync(join(REPORT_HOLD_DIRECTORY, `held-${encodeURIComponent(database)}`), String(Date.now()));
-	writeFileSync(join(REPORT_HOLD_DIRECTORY, 'held'), String(Date.now()));
+	try {
+		writeFileSync(join(REPORT_HOLD_DIRECTORY, `held-${encodeURIComponent(database)}`), String(Date.now()));
+		writeFileSync(join(REPORT_HOLD_DIRECTORY, 'held'), String(Date.now()));
+	} catch (error) {
+		// still park: a marker that never appears fails the test's bounded wait instead of releasing early
+		logger.warn?.('[test] could not publish an own-origin report hold', error);
+	}
 	logger.warn?.(`[test] holding own-origin recovery reports for ${database} until ${release} exists`);
 	while (!existsSync(release)) await delay(50);
 }

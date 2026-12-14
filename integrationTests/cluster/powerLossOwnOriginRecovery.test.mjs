@@ -307,7 +307,7 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 	test('a lock taken on A after the restart waits for its recovery and sees the lost write', async (t) => {
 		if (!nodeA) return t.skip('RocksDB only');
 		assert.ok(simulated, 'runs only after the power-loss simulation test passed');
-		await waitForCondition(() => existsSync(join(reportHoldDir, `held-${DB}`)), {
+		await waitForCondition(() => existsSync(join(reportHoldDir, `held-${encodeURIComponent(DB)}`)), {
 			timeoutMs: 60_000,
 			description: `B to return A's writes (A's report parked in ${reportHoldDir})`,
 		});
@@ -402,7 +402,7 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 			boot: SECOND_BOOT,
 			beforeStart: () => writeFile(marker, 'injected-sync-failure'),
 		});
-		await waitForCondition(() => existsSync(join(holdDir, `held-${DB}`)), {
+		await waitForCondition(() => existsSync(join(holdDir, `held-${encodeURIComponent(DB)}`)), {
 			timeoutMs: 60_000,
 			description: `B to return A's writes after the recorded sync failure (A's report parked in ${holdDir})`,
 		});
