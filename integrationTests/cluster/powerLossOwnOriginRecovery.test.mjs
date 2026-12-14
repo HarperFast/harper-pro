@@ -113,24 +113,24 @@ async function readCounters(node, ids) {
 	return values;
 }
 
-/** Each peer's `yes`/`no` from `noteRecoveryDecisionForTest`, once `peers` of them decided whether to ask for `database`. */
 async function recoveryDecisions(holdDir, database, peers) {
-	const prefix = `asked-${database}-`;
-	let names = [];
+	const directory = join(holdDir, `asked-${database}`);
+	const decisions = {};
 	await waitForCondition(
 		async () => {
-			names = (await readdir(holdDir)).filter((name) => name.startsWith(prefix));
-			return names.length >= peers;
+			for (const name of existsSync(directory) ? await readdir(directory) : []) {
+				const [, peer, asked] = name.match(/^(.+)\.(yes|no)$/) ?? [];
+				if (peer && decisions[peer] !== 'yes') decisions[peer] = asked;
+			}
+			return Object.keys(decisions).length >= peers;
 		},
 		{
 			timeoutMs: 60_000,
 			pollMs: 200,
 			description: () =>
-				`A to decide whether to ask ${peers} peers for its ${database} writes: ${JSON.stringify(names)}`,
+				`A to decide whether to ask ${peers} peers for its ${database} writes: ${JSON.stringify(decisions)}`,
 		}
 	);
-	const decisions = {};
-	for (const name of names) decisions[name.slice(prefix.length)] = await readFile(join(holdDir, name), 'utf8');
 	return decisions;
 }
 
@@ -375,6 +375,7 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 		if (!nodeA) return t.skip('RocksDB only');
 		assert.ok(recovered, 'runs only after A recovered');
 		const holdDir = await crashAndRestartA({ boot: SECOND_BOOT });
+		t.after(() => writeFile(join(holdDir, 'release'), ''));
 		// lockKey's last grant was A's n=4, minted on this boot: a new epoch would hold it behind the parked report
 		const increment = await call(nodeA, 'LockedIncrement/', { id: lockKey, timeout: 10_000 });
 		assert.equal(increment.status, 200, `the lock on A waited for a recovery: ${JSON.stringify(increment.body)}`);

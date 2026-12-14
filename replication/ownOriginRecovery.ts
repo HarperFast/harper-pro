@@ -12,7 +12,7 @@
  * on the main thread before workers start, and one report row per peer, written by whichever thread holds
  * that peer's socket once its recovered rows are durable.
  */
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getDatabases } from '../core/resources/databases.ts';
@@ -709,25 +709,25 @@ export function flushAfterNow(rootStore: any): Promise<void> {
 
 /** Test-only: parks reports until `<dir>/release` exists, so a test can act while recovery is unconfirmed. */
 const REPORT_HOLD_DIRECTORY = process.env.HARPER_TEST_HOLD_OWN_ORIGIN_REPORT_DIR;
-async function holdReportForTest(): Promise<void> {
+async function holdReportForTest(database: string): Promise<void> {
 	if (!REPORT_HOLD_DIRECTORY) return;
 	const release = join(REPORT_HOLD_DIRECTORY, 'release');
 	if (existsSync(release)) return;
 	writeFileSync(join(REPORT_HOLD_DIRECTORY, 'held'), String(Date.now()));
-	logger.warn?.(`[test] holding own-origin recovery reports until ${release} exists`);
+	logger.warn?.(`[test] holding own-origin recovery reports for ${database} until ${release} exists`);
 	while (!existsSync(release)) await delay(50);
 }
 
 /**
- * Test-only: records whether this start asked `peer` for its own `database` writes, at the decision rather than at
- * the report, so a test can tell "not asked" from "not reported yet". An ask is never overwritten by a later no.
+ * Test-only: records the decision itself, so a test can tell "not asked" from "not reported yet". Empty files named by
+ * the decision appear whole to a reader; a peer with any `.yes` was asked.
  */
 export function noteRecoveryDecisionForTest(database: string, peer: string, asked: boolean): void {
 	if (!REPORT_HOLD_DIRECTORY) return;
 	try {
-		writeFileSync(join(REPORT_HOLD_DIRECTORY, `asked-${database}-${peer}`), asked ? 'yes' : 'no', {
-			flag: asked ? 'w' : 'wx',
-		});
+		const directory = join(REPORT_HOLD_DIRECTORY, `asked-${database}`);
+		mkdirSync(directory, { recursive: true });
+		writeFileSync(join(directory, `${peer}.${asked ? 'yes' : 'no'}`), '', { flag: 'wx' });
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== 'EEXIST')
 			logger.warn?.('[test] could not record an own-origin recovery decision', error);
@@ -746,7 +746,7 @@ export function settleOwnOriginReport(
 	retry: () => void
 ): void {
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	holdReportForTest()
+	holdReportForTest(database)
 		.then(() => {
 			const deadline = new Promise<never>((_, reject) => {
 				timer = setTimeout(
