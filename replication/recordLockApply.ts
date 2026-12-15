@@ -589,9 +589,11 @@ function hopError(error: unknown): string {
 	return (error as Error)?.message ?? String(error);
 }
 
+class HopTimeoutError extends Error {}
+
 function withHopDeadline<T>(hop: Promise<T>, ms: number, what: string): Promise<T> {
 	return new Promise<T>((resolve, reject) => {
-		const timer = setTimeout(() => reject(new Error(`${what} did not answer within ${ms}ms`)), ms).unref();
+		const timer = setTimeout(() => reject(new HopTimeoutError(`${what} did not answer within ${ms}ms`)), ms).unref();
 		hop.then(resolve, reject).finally(() => clearTimeout(timer));
 	});
 }
@@ -611,28 +613,20 @@ const RESURVEY_MS = 3_000;
 /** A hop refusal reaches the coordinator as a message. */
 async function staleAfterHop(
 	step: 'stage' | 'activate',
-	live: string[],
-	report: ApplyReport,
+	refusing: string[],
 	survey: (node: string, ms: number) => Promise<SurveyReply | { error: string }>,
 	{ generation, digest }: { generation: number; digest: string },
 	hopMs: number
 ): Promise<StaleReport | undefined> {
-	const budget = Math.min(RESURVEY_MS, hopMs);
-	const deadline = performance.now() + budget;
-	// All at once, not in lanes: refusing nodes that hang would otherwise use up the budget before an overtaken one is asked.
-	const now = await Promise.all(
-		live
-			.filter((node) => report.nodes[node][step]?.action === 'failed')
-			.map(async (node): Promise<[string, SurveyReply] | undefined> => {
-				const reply = await survey(node, budget);
-				return performance.now() < deadline && !('error' in reply) && reply.node === node ? [node, reply] : undefined;
-			})
-	);
-	const stale = staleOver(
-		now.filter((entry) => entry !== undefined),
-		generation,
-		digest
-	);
+	const now: [string, SurveyReply][] = [];
+	const deadline = performance.now() + Math.min(RESURVEY_MS, hopMs);
+	await forEachNode(refusing, async (node) => {
+		const remaining = Math.floor(deadline - performance.now());
+		if (remaining < 1) return;
+		const reply = await survey(node, remaining);
+		if (performance.now() < deadline && !('error' in reply) && reply.node === node) now.push([node, reply]);
+	});
+	const stale = staleOver(now, generation, digest);
 	return stale && { step, ...stale };
 }
 
@@ -811,6 +805,13 @@ async function runApply(
 	const { generation, digest } = plan;
 	report.generation = generation;
 	report.digest = digest;
+	const timedOut = new Set<string>();
+	// An overtaken node refuses rather than timing out, so ask the nodes that answered first: lanes waiting
+	// out the re-survey budget on nodes that hang would otherwise never reach it.
+	const refusedAt = (step: 'stage' | 'activate') =>
+		live
+			.filter((node) => report.nodes[node][step]?.action === 'failed')
+			.sort((a, b) => Number(timedOut.has(a)) - Number(timedOut.has(b)));
 
 	let failed = false;
 	const stage: TransitionOperation = {
@@ -849,6 +850,7 @@ async function runApply(
 			for (const name of [...(reply.explicit ?? []), ...(reply.staged?.explicit ?? [])]) explicit.add(name);
 		} catch (error) {
 			failed = true;
+			if (error instanceof HopTimeoutError) timedOut.add(node);
 			entry.stage = { action: 'failed', error: hopError(error) };
 		}
 	});
@@ -857,7 +859,7 @@ async function runApply(
 		const stale =
 			request.generation === undefined
 				? undefined
-				: await staleAfterHop('stage', live, report, survey, { generation, digest }, timeouts.hopMs);
+				: await staleAfterHop('stage', refusedAt('stage'), survey, { generation, digest }, timeouts.hopMs);
 		if (stale) report.stale = stale;
 		report.reason = stale
 			? `${staleReason(generation, stale)}; nothing was activated. Read the current home map and send a new call`
@@ -915,6 +917,7 @@ async function runApply(
 			entry.activate = { action: entry.stage?.action === 'already-active' ? 'noop' : 'activated' };
 		} catch (error) {
 			failed = true;
+			if (error instanceof HopTimeoutError) timedOut.add(node);
 			entry.activate = { action: 'failed', error: hopError(error) };
 		}
 	});
@@ -923,7 +926,7 @@ async function runApply(
 		const stale =
 			request.generation === undefined
 				? undefined
-				: await staleAfterHop('activate', live, report, survey, { generation, digest }, timeouts.hopMs);
+				: await staleAfterHop('activate', refusedAt('activate'), survey, { generation, digest }, timeouts.hopMs);
 		if (stale) report.stale = stale;
 		report.reason = stale
 			? `${staleReason(generation, stale)}; it may have activated on some nodes before that, and a retry cannot complete. Read the current home map and send a new call`

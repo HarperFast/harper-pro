@@ -957,10 +957,10 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 		assert.strictEqual(error.http_resp_msg.stale, undefined, 'no evidence arrived, so it is not called stale');
 	});
 
-	it('reports an overtaken node even when more refusing nodes than one lane batch hang when asked again', async () => {
-		const many = Array.from({ length: HOP_CONCURRENCY + 1 }, (_, index) => `n${String(index).padStart(2, '0')}`);
+	it('asks an overtaken node before more nodes that timed out than the lanes hold, and never past the cap', async () => {
+		const many = Array.from({ length: HOP_CONCURRENCY + 3 }, (_, index) => `n${String(index).padStart(2, '0')}`);
 		const [overtaken, ...hanging] = [many.at(-1), ...many.slice(0, -1)];
-		const hang = [];
+		const hang = hanging.map((node) => `stage:${node}`);
 		const cluster = fakeCluster(Object.fromEntries(many.map((node) => [node, undefined])), {
 			hang,
 			before: {
@@ -968,12 +968,15 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 				[`stage:${overtaken}`]: (rows) =>
 					rows.set(overtaken, planStage(undefined, 'db', 2, [overtaken], digestOf(2, [overtaken]), T, [overtaken]).row),
 			},
-			fail: Object.fromEntries(hanging.map((node) => [`stage:${node}`, 'socket hang up'])),
 		});
 		const error = await refused(
 			applyHomes({ database: 'db', homes: many, generation: 1 }, cluster.peers, { hopMs: 1_000, stageMs: 1_000 })
 		);
 		assert.deepStrictEqual(error.http_resp_msg.stale, { step: 'stage', currentGeneration: 2, nodes: [overtaken] });
+		const resurveys = cluster.calls.slice(cluster.calls.lastIndexOf(`stage:${overtaken}`) + 1);
+		assert.strictEqual(resurveys[0], `survey:${overtaken}`);
+		// Its lane takes one more; the other lanes wait out the budget, so two nodes that timed out are never asked.
+		assert.strictEqual(resurveys.length, HOP_CONCURRENCY + 1);
 	});
 
 	it('a numbered hop that fails for another reason is not stale', async () => {
