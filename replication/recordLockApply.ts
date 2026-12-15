@@ -177,8 +177,7 @@ function floorOf(reply: SurveyReply): number {
 }
 
 /**
- * The row's floor when it has reached `generation` holding anything but `(generation, digest)`: exactly
- * the rows `planStage` and `planActivate` refuse that generation on for its floor or digest, and floors
+ * Exactly the rows `planStage` and `planActivate` refuse `generation` on for its floor or digest. Floors
  * never fall, so a call pinned there cannot complete on that node.
  */
 function overtakenAt(reply: SurveyReply, generation: number, digest: string): number | undefined {
@@ -201,7 +200,13 @@ function staleOver(replies: Iterable<[string, SurveyReply]>, generation: number,
 }
 
 function staleReason(generation: number, stale: { currentGeneration: number; nodes: string[] }): string {
-	return `generation ${generation} is stale: ${stale.nodes.join(', ')} already acted on it with another map, or on a later generation (up to ${stale.currentGeneration}), so no call naming it can stage or activate there`;
+	return `generation ${generation} is stale: ${stale.nodes.join(', ')} already acted on it with another map, or on a later generation (up to ${stale.currentGeneration}), so this call cannot stage or activate there`;
+}
+
+function rerun(request: { generation?: number }): string {
+	return request.generation === undefined
+		? 'Re-run this call; without generation it plans again over the current map, so read the map first if it may have changed'
+		: 'Re-run this call';
 }
 
 function sameSet(a: string[], b: string[]): boolean {
@@ -855,7 +860,7 @@ async function runApply(
 		if (stale) report.stale = stale;
 		report.reason = stale
 			? `${staleReason(generation, stale)}; nothing was activated. Read the current home map and send a new call`
-			: 'staging did not complete on every node; nothing was activated. Re-run this call';
+			: `staging did not complete on every node; nothing was activated. ${rerun(request)}`;
 		throw new ApplyRefusedError(report, 503);
 	}
 	const lateUnmarked = unmarked(plan.alreadyActive);
@@ -921,7 +926,7 @@ async function runApply(
 		if (stale) report.stale = stale;
 		report.reason = stale
 			? `${staleReason(generation, stale)}; it may have activated on some nodes before that, and a retry cannot complete. Read the current home map and send a new call`
-			: 'activation did not complete on every node in homes. Re-run this call';
+			: `activation did not complete on every node in homes. ${rerun(request)}`;
 		throw new ApplyRefusedError(report, 503);
 	}
 	report.outcome = 'activated';

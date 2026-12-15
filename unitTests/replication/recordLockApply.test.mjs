@@ -935,11 +935,11 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 			assert.strictEqual(cluster.rows.get(node).staged.generation, 2, 'the newer map is untouched');
 	});
 
-	it('an unnumbered call that loses the same race keeps the plain retry, since a re-run plans again', async () => {
+	it('an unnumbered call that loses the same race is told to re-run, and that a re-run plans again', async () => {
 		const cluster = fakeCluster({ a: undefined, b: undefined, c: undefined }, { before: { 'stage:b': overtake('b') } });
 		const error = await refused(applyHomes({ database: 'db', homes }, cluster.peers));
 		assert.strictEqual(error.http_resp_msg.stale, undefined);
-		assert.match(error.http_resp_msg.error, /Re-run this call/);
+		assert.match(error.http_resp_msg.error, /Re-run this call; without generation it plans again over the current map/);
 	});
 
 	it('a refusing node that hangs when asked again does not hold the answer past the re-survey bound', async () => {
