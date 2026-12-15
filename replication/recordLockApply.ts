@@ -607,7 +607,6 @@ async function forEachNode(nodes: string[], task: (node: string) => Promise<void
 /** One apply at a time per row key on this worker; the per-node planners keep a concurrent apply elsewhere safe. */
 const applyQueues = new Map<string, Promise<unknown>>();
 const RESURVEY_MS = 3_000;
-const MIN_RESURVEY_HOP_MS = 100;
 
 /** A hop refusal reaches the coordinator as a message. */
 async function staleAfterHop(
@@ -618,20 +617,22 @@ async function staleAfterHop(
 	{ generation, digest }: { generation: number; digest: string },
 	hopMs: number
 ): Promise<StaleReport | undefined> {
-	const now: [string, SurveyReply][] = [];
 	const budget = Math.min(RESURVEY_MS, hopMs);
 	const deadline = performance.now() + budget;
-	await forEachNode(
-		live.filter((node) => report.nodes[node][step]?.action === 'failed'),
-		async (node) => {
-			// A hop timer can fire just short of the deadline; a survey with no time left only adds an RPC.
-			const remaining = Math.floor(deadline - performance.now());
-			if (remaining < Math.min(MIN_RESURVEY_HOP_MS, budget / 2)) return;
-			const reply = await survey(node, remaining);
-			if (performance.now() < deadline && !('error' in reply) && reply.node === node) now.push([node, reply]);
-		}
+	// All at once, not in lanes: refusing nodes that hang would otherwise use up the budget before an overtaken one is asked.
+	const now = await Promise.all(
+		live
+			.filter((node) => report.nodes[node][step]?.action === 'failed')
+			.map(async (node): Promise<[string, SurveyReply] | undefined> => {
+				const reply = await survey(node, budget);
+				return performance.now() < deadline && !('error' in reply) && reply.node === node ? [node, reply] : undefined;
+			})
 	);
-	const stale = staleOver(now, generation, digest);
+	const stale = staleOver(
+		now.filter((entry) => entry !== undefined),
+		generation,
+		digest
+	);
 	return stale && { step, ...stale };
 }
 

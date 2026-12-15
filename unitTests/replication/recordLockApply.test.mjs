@@ -957,25 +957,23 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 		assert.strictEqual(error.http_resp_msg.stale, undefined, 'no evidence arrived, so it is not called stale');
 	});
 
-	it('sends no re-survey once the bound has passed, however many nodes refused', async () => {
+	it('reports an overtaken node even when more refusing nodes than one lane batch hang when asked again', async () => {
 		const many = Array.from({ length: HOP_CONCURRENCY + 1 }, (_, index) => `n${String(index).padStart(2, '0')}`);
+		const [overtaken, ...hanging] = [many.at(-1), ...many.slice(0, -1)];
 		const hang = [];
 		const cluster = fakeCluster(Object.fromEntries(many.map((node) => [node, undefined])), {
 			hang,
-			before: Object.fromEntries(many.map((node) => [`stage:${node}`, () => hang.push(`survey:${node}`)])),
-			fail: Object.fromEntries(many.map((node) => [`stage:${node}`, 'socket hang up'])),
+			before: {
+				...Object.fromEntries(hanging.map((node) => [`stage:${node}`, () => hang.push(`survey:${node}`)])),
+				[`stage:${overtaken}`]: (rows) =>
+					rows.set(overtaken, planStage(undefined, 'db', 2, [overtaken], digestOf(2, [overtaken]), T, [overtaken]).row),
+			},
+			fail: Object.fromEntries(hanging.map((node) => [`stage:${node}`, 'socket hang up'])),
 		});
-		await refused(
-			applyHomes({ database: 'db', homes: many, generation: 1 }, cluster.peers, { hopMs: 4_000, stageMs: 4_000 })
+		const error = await refused(
+			applyHomes({ database: 'db', homes: many, generation: 1 }, cluster.peers, { hopMs: 1_000, stageMs: 1_000 })
 		);
-		const resurveys = () =>
-			cluster.calls
-				.slice(cluster.calls.lastIndexOf(`stage:${many.at(-1)}`))
-				.filter((call) => call.startsWith('survey:'));
-		assert.strictEqual(resurveys().length, HOP_CONCURRENCY);
-		// Each parked survey times out at its own hop deadline; a lane that outlived the bound would then start the next one.
-		await delay(1_500);
-		assert.strictEqual(resurveys().length, HOP_CONCURRENCY, 'no lane starts a survey after the answer');
+		assert.deepStrictEqual(error.http_resp_msg.stale, { step: 'stage', currentGeneration: 2, nodes: [overtaken] });
 	});
 
 	it('a numbered hop that fails for another reason is not stale', async () => {
