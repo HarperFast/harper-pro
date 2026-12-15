@@ -803,9 +803,7 @@ async function runApply(
 	report.generation = generation;
 	report.digest = digest;
 	const failedAfter = new Map<string, number>();
-	// An overtaken node refuses at once, so ask the nodes whose hop failed fastest first: lanes waiting out
-	// the re-survey budget on nodes that hang would otherwise never reach it. Elapsed time, since each
-	// transport times a hop out with its own error.
+	// Elapsed time, not the error type: each transport times a hop out with its own error.
 	const refusedAt = (step: 'stage' | 'activate') =>
 		live
 			.filter((node) => report.nodes[node][step]?.action === 'failed')

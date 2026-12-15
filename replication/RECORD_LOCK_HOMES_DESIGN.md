@@ -454,8 +454,7 @@ nodes again. That is best-effort evidence of the state now, not of why the hop f
 An overtaken node refuses at once, so nodes are asked in the order their hop failed, fastest first
 (`refusedAt`, by elapsed time, since each transport times a hop out with its own error). A node that
 failed fast for another reason and then hangs can still hold a lane; a repeat gets `stale` at the
-survey. `stale` is present only when a refusing
-node answers in time and shows the call overtaken, and an activation can be reported stale after
+survey once an overtaken node answers. `stale` is present only when a refusing node answers in time and shows the call overtaken, and an activation can be reported stale after
 every home already activated it. The outcome stays `incomplete` and 503, because some nodes may have
 staged; only the survey's `stale` means nothing was written. An unnumbered call is never classified:
 re-planning is its contract. The fence is on generations, not membership: a removal that applies no
