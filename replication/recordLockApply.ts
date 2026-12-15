@@ -589,11 +589,9 @@ function hopError(error: unknown): string {
 	return (error as Error)?.message ?? String(error);
 }
 
-class HopTimeoutError extends Error {}
-
 function withHopDeadline<T>(hop: Promise<T>, ms: number, what: string): Promise<T> {
 	return new Promise<T>((resolve, reject) => {
-		const timer = setTimeout(() => reject(new HopTimeoutError(`${what} did not answer within ${ms}ms`)), ms).unref();
+		const timer = setTimeout(() => reject(new Error(`${what} did not answer within ${ms}ms`)), ms).unref();
 		hop.then(resolve, reject).finally(() => clearTimeout(timer));
 	});
 }
@@ -610,7 +608,6 @@ async function forEachNode(nodes: string[], task: (node: string) => Promise<void
 const applyQueues = new Map<string, Promise<unknown>>();
 const RESURVEY_MS = 3_000;
 
-/** A hop refusal reaches the coordinator as a message. */
 async function staleAfterHop(
 	step: 'stage' | 'activate',
 	refusing: string[],
@@ -805,13 +802,14 @@ async function runApply(
 	const { generation, digest } = plan;
 	report.generation = generation;
 	report.digest = digest;
-	const timedOut = new Set<string>();
-	// An overtaken node refuses rather than timing out, so ask the nodes that answered first: lanes waiting
-	// out the re-survey budget on nodes that hang would otherwise never reach it.
+	const failedAfter = new Map<string, number>();
+	// An overtaken node refuses at once, so ask the nodes whose hop failed fastest first: lanes waiting out
+	// the re-survey budget on nodes that hang would otherwise never reach it. Elapsed time, since each
+	// transport times a hop out with its own error.
 	const refusedAt = (step: 'stage' | 'activate') =>
 		live
 			.filter((node) => report.nodes[node][step]?.action === 'failed')
-			.sort((a, b) => Number(timedOut.has(a)) - Number(timedOut.has(b)));
+			.sort((a, b) => failedAfter.get(a)! - failedAfter.get(b)!);
 
 	let failed = false;
 	const stage: TransitionOperation = {
@@ -828,6 +826,7 @@ async function runApply(
 	if (HOLD_FILE) await holdForTest(HOLD_FILE, 'stage');
 	await forEachNode(live, async (node) => {
 		const entry = report.nodes[node];
+		const started = performance.now();
 		if (plan.alreadyActive.has(node)) {
 			entry.stage = { action: 'already-active' };
 			return;
@@ -850,7 +849,7 @@ async function runApply(
 			for (const name of [...(reply.explicit ?? []), ...(reply.staged?.explicit ?? [])]) explicit.add(name);
 		} catch (error) {
 			failed = true;
-			if (error instanceof HopTimeoutError) timedOut.add(node);
+			failedAfter.set(node, performance.now() - started);
 			entry.stage = { action: 'failed', error: hopError(error) };
 		}
 	});
@@ -896,6 +895,7 @@ async function runApply(
 	if (Object.values(report.nodes).some((entry) => entry.stage?.action === 'staged')) await delay(MIN_DRAIN_BACKSTOP_MS);
 	await forEachNode(live, async (node) => {
 		const entry = report.nodes[node];
+		const started = performance.now();
 		if (entry.role === 'departing') {
 			entry.activate = { action: 'skipped' };
 			return;
@@ -917,7 +917,7 @@ async function runApply(
 			entry.activate = { action: entry.stage?.action === 'already-active' ? 'noop' : 'activated' };
 		} catch (error) {
 			failed = true;
-			if (error instanceof HopTimeoutError) timedOut.add(node);
+			failedAfter.set(node, performance.now() - started);
 			entry.activate = { action: 'failed', error: hopError(error) };
 		}
 	});

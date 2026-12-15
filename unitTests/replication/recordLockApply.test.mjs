@@ -654,7 +654,10 @@ describe('planActivation: only a proof on every freshly staged node skips the in
  * Peers as the orchestrator sees them: each holds a row driven by the same pure planners the real
  * per-node operations use, answers with an injectable drain result, and can be made to fail a hop.
  */
-function fakeCluster(rowsByNode, { quiesced = {}, fail = {}, hang = [], self, legacy = [], before = {} } = {}) {
+function fakeCluster(
+	rowsByNode,
+	{ quiesced = {}, fail = {}, hang = [], timeOut = [], self, legacy = [], before = {} } = {}
+) {
 	const rows = new Map(Object.entries(rowsByNode));
 	const calls = [];
 	const stages = [];
@@ -664,12 +667,15 @@ function fakeCluster(rowsByNode, { quiesced = {}, fail = {}, hang = [], self, le
 		stages,
 		peers: {
 			self: () => self,
-			async send(node, operation) {
+			async send(node, operation, ms) {
 				calls.push(`${operation.action}:${node}`);
 				before[`${operation.action}:${node}`]?.(rows);
 				const failure = fail[`${operation.action}:${node}`];
 				if (failure) throw new Error(failure);
 				if (hang.includes(`${operation.action}:${node}`)) return new Promise(() => {});
+				// Like the replication transport, which times a hop out with its own error before the coordinator's timer.
+				if (timeOut.includes(`${operation.action}:${node}`))
+					return new Promise((resolve, reject) => setTimeout(() => reject(new Error(`${node} timed out`)), ms));
 				const row = rows.get(node);
 				if (operation.action === 'survey') {
 					if (!rows.has(node) && node !== self) throw new Error('no route to ' + node);
@@ -881,7 +887,6 @@ describe('applyHomes over fake peers', function () {
 });
 
 describe('applyHomes: a call that names its generation reports a hop refusal from a node that passed it as stale', function () {
-	// Every activation after a fresh stage waits out MIN_DRAIN_BACKSTOP_MS (2s by default).
 	this.timeout(30_000);
 	const homes = ['a', 'b', 'c'];
 	const otherMap = ['a', 'b'];
@@ -960,11 +965,11 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 	it('asks an overtaken node before more nodes that timed out than the lanes hold, and never past the cap', async () => {
 		const many = Array.from({ length: HOP_CONCURRENCY + 3 }, (_, index) => `n${String(index).padStart(2, '0')}`);
 		const [overtaken, ...hanging] = [many.at(-1), ...many.slice(0, -1)];
-		const hang = hanging.map((node) => `stage:${node}`);
+		const timeOut = hanging.map((node) => `stage:${node}`);
 		const cluster = fakeCluster(Object.fromEntries(many.map((node) => [node, undefined])), {
-			hang,
+			timeOut,
 			before: {
-				...Object.fromEntries(hanging.map((node) => [`stage:${node}`, () => hang.push(`survey:${node}`)])),
+				...Object.fromEntries(hanging.map((node) => [`stage:${node}`, () => timeOut.push(`survey:${node}`)])),
 				[`stage:${overtaken}`]: (rows) =>
 					rows.set(overtaken, planStage(undefined, 'db', 2, [overtaken], digestOf(2, [overtaken]), T, [overtaken]).row),
 			},
@@ -975,7 +980,6 @@ describe('applyHomes: a call that names its generation reports a hop refusal fro
 		assert.deepStrictEqual(error.http_resp_msg.stale, { step: 'stage', currentGeneration: 2, nodes: [overtaken] });
 		const resurveys = cluster.calls.slice(cluster.calls.lastIndexOf(`stage:${overtaken}`) + 1);
 		assert.strictEqual(resurveys[0], `survey:${overtaken}`);
-		// Its lane takes one more; the other lanes wait out the budget, so two nodes that timed out are never asked.
 		assert.strictEqual(resurveys.length, HOP_CONCURRENCY + 1);
 	});
 
