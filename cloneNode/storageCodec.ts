@@ -90,24 +90,22 @@ function assertCodecOpens(value: unknown, source: string): void {
 }
 
 /**
- * `ownLayers` are flat configs, lowest precedence first; `ownElsewhere` and `blankRocksOverride` describe layers core
- * applies over whatever the clone stages or writes. Without `leaderArgs`, only this node's own settings are known.
+ * `ownLayers` are flat configs, lowest precedence first, ending with the `HARPER_*_CONFIG` composition core applies over
+ * whatever the clone writes; `blankRocksOverride` describes a layer it applies that sets no codec. Without `leaderArgs`,
+ * only this node's own settings are known.
  */
 export function withClonedCompression(
 	configArgs: Record<string, any>,
 	leaderArgs: Record<string, any> | undefined,
 	ownLayers: Record<string, any>[],
-	{
-		ownElsewhere,
-		usesRocks,
-		blankRocksOverride = false,
-	}: { ownElsewhere: boolean; usesRocks: boolean; blankRocksOverride?: boolean }
+	{ usesRocks, blankRocksOverride = false }: { usesRocks: boolean; blankRocksOverride?: boolean }
 ): Record<string, any> {
 	const result: Record<string, any> = {};
 	for (const [param, value] of Object.entries(configArgs)) {
 		if (!isCompressionParam(param) && param !== ROCKS_COMPRESSION) result[param] = value;
 	}
-	if (ownElsewhere || ownLayers.some(setsAny)) {
+	const ownSettings = ownLayers.some(setsAny);
+	if (ownSettings) {
 		for (const layer of ownLayers) {
 			if (setsCompression(layer)) {
 				for (const param of Object.keys(result)) if (isCompressionParam(param)) delete result[param];
@@ -120,7 +118,7 @@ export function withClonedCompression(
 		if (setsSetting(leaderArgs, ROCKS_COMPRESSION)) result[ROCKS_COMPRESSION] = leaderArgs[ROCKS_COMPRESSION];
 		if (!setsCompression(leaderArgs)) result[COMPRESSION] = false;
 	} else return result;
-	const source = ownElsewhere || !leaderArgs || ownLayers.some(setsAny) ? 'this node' : 'the leader';
+	const source = ownSettings || !leaderArgs ? 'this node' : 'the leader';
 	if (usesRocks) assertCodecOpens(result[ROCKS_COMPRESSION], source);
 	if (blankRocksOverride && setsSetting(result, ROCKS_COMPRESSION)) {
 		throw new CloneCodecRefusedError(

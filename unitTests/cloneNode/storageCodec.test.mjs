@@ -21,11 +21,10 @@ const compressionOf = (args) =>
 			([param, value]) => param.startsWith('storage_') && (value === null || typeof value !== 'object')
 		)
 	);
-/** What cloneNode composes: this node's layers are flat, as `flattenConfig` leaves its config file. */
-function cloned(leaderStorage, { template = {}, local = {}, cli = {}, ownElsewhere = false, usesRocks = true } = {}) {
+function cloned(leaderStorage, { template = {}, local = {}, cli = {}, composed = {}, usesRocks = true } = {}) {
 	const leader = { rootPath: '/leader', storage: leaderStorage };
 	const configArgs = composeClonedConfigArgs(leader, local, {}, cli);
-	return withClonedCompression(configArgs, flattenConfig(leader), [template, local, cli], { ownElsewhere, usesRocks });
+	return withClonedCompression(configArgs, flattenConfig(leader), [template, local, cli, composed], { usesRocks });
 }
 const enabledCodec = toRocksCompression(true);
 
@@ -70,7 +69,8 @@ describe('clone storage codec', () => {
 			const leaderStorage = { compression: false, rocks: { compression: 'none' } };
 			const cli = { storage_rocks_compression: 'lz4' };
 			assert.deepStrictEqual(compressionOf(cloned(leaderStorage, { cli })), { storage_rocks_compression: 'lz4' });
-			assert.deepStrictEqual(compressionOf(cloned(leaderStorage, { ownElsewhere: true })), {});
+			const composed = flattenConfig({ storage: { compression: true } });
+			assert.deepStrictEqual(compressionOf(cloned(leaderStorage, { composed })), { storage_compression: true });
 		});
 
 		it("applies this node's layers in order, each setting whole", () => {
@@ -93,6 +93,18 @@ describe('clone storage codec', () => {
 			assert.deepStrictEqual(compressionOf(cloned({ compression: false }, { cli })), {
 				storage_compression_threshold: 2000,
 			});
+		});
+
+		it("ranks HARPER_*_CONFIG over this node's other layers, as the file core writes does, and checks its codec", () => {
+			const cli = { storage_compression: true };
+			const composed = flattenConfig({ storage: { compression: false } });
+			assert.deepStrictEqual(compressionOf(cloned({ compression: true }, { cli, composed })), {
+				storage_compression: false,
+			});
+			assert.throws(
+				() => cloned({}, { composed: { storage_rocks_compression: 'no-such-codec' } }),
+				(error) => error instanceof CloneCodecRefusedError && /this node names/.test(error.message)
+			);
 		});
 
 		it('refuses a codec this node names itself when this build cannot open it', () => {
@@ -150,7 +162,7 @@ describe('clone storage codec', () => {
 			const recorded = readRootCompressionRecord(
 				rootCompressionRecord(flattenConfig({ storage: { compression: false } }))
 			);
-			const options = { ownElsewhere: false, usesRocks: true };
+			const options = { usesRocks: true };
 			assert.deepStrictEqual(compressionOf(withClonedCompression(installed, leader, [{}, recorded, {}], options)), {
 				storage_compression: false,
 			});
@@ -166,7 +178,7 @@ describe('clone storage codec', () => {
 
 	describe('without the leader', () => {
 		it("stages only this node's own settings", () => {
-			const options = { ownElsewhere: false, usesRocks: true };
+			const options = { usesRocks: true };
 			assert.deepStrictEqual(compressionOf(withClonedCompression({}, undefined, [{}, {}, {}], options)), {});
 			const own = withClonedCompression({}, undefined, [{}, { storage_compression: false }, {}], options);
 			assert.deepStrictEqual(codecEnvToStage(own, nothingRead), { STORAGE_COMPRESSION: 'false' });
@@ -174,7 +186,7 @@ describe('clone storage codec', () => {
 	});
 
 	describe('a blank storage.rocks.compression override', () => {
-		const options = { ownElsewhere: false, usesRocks: true, blankRocksOverride: true };
+		const options = { usesRocks: true, blankRocksOverride: true };
 		it("refuses when it would replace the leader's explicit codec", () => {
 			const leader = flattenConfig({ storage: { compression: true, rocks: { compression: 'none' } } });
 			assert.throws(
@@ -231,7 +243,9 @@ describe('clone storage codec', () => {
 		it('leaves a setting to a layer install() reads itself', () => {
 			const readsCompression = (param) => param === 'storage_compression';
 			assert.deepStrictEqual(codecEnvToStage(cloned({ compression: false }), readsCompression), {});
-			assert.deepStrictEqual(codecEnvToStage(cloned({ compression: false }, { ownElsewhere: true }), nothingRead), {});
+			const composed = { storage_rocks_compression: 'none' };
+			const readsRocks = (param) => param === 'storage_rocks_compression';
+			assert.deepStrictEqual(codecEnvToStage(cloned({ compression: true }, { composed }), readsRocks), {});
 		});
 	});
 

@@ -305,6 +305,9 @@ export async function cloneNode(): Promise<void> {
 	const systemExists: boolean = pathExists(systemDBPath);
 	installing = freshClone || !systemExists;
 	installTemplate = readInstallTemplate();
+	// Only a forced reclone gets here with `cloned: true`: that node's file is its own, not an installer's
+	const completedRoot = Boolean(hdbConfig?.cloned);
+	if (installing || completedRoot) recordRootCompression(completedRoot);
 	// Certificate auth cannot reach the leader before Harper starts: that identity is in the system database
 	let codecEnv: Record<string, string> = {};
 	let leaderConfigSnapshot: Record<string, any> | undefined;
@@ -318,10 +321,7 @@ export async function cloneNode(): Promise<void> {
 		// Request to leader to verify connectivity and credentials before proceeding with clone
 		await leaderRequest({ operation: OPERATIONS_ENUM.GET_STATUS });
 	}
-	if (installing) {
-		recordRootCompression();
-		await installHarper(codecEnv);
-	}
+	if (installing) await installHarper(codecEnv);
 
 	// Custody clone gate (#166): latch BEFORE Harper starts (and on every clone-mode boot, resume
 	// included) so secretCustody never self-generates an env-secrets keypair that diverges from the
@@ -1321,9 +1321,12 @@ function clonedConfigArgs(
 	const writesLmdb = namesOnlyLmdb(configData[CONFIG_PARAMS.STORAGE_ENGINE]);
 	const rocks = CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION;
 	const overridesWithoutCodec = (value: unknown) => value !== undefined && !setsSetting({ [rocks]: value }, rocks);
-	const ownLayers = [installTemplate, recordedRootCompression() ?? (installing ? hdbConfig : {}), cliArgs];
+	// createConfigFile lets HARPER_DEFAULT_CONFIG keep the paths it sets, so the composition outranks the clone's args
+	const composedLayer = composedConfig.storage
+		? flattenConfig({ storage: structuredClone(composedConfig.storage) })
+		: {};
+	const ownLayers = [installTemplate, recordedRootCompression() ?? {}, cliArgs, composedLayer];
 	return withClonedCompression(configData, compressionLeader && flattenConfig(compressionLeader), ownLayers, {
-		ownElsewhere: composedSets(CONFIG_PARAMS.STORAGE_COMPRESSION) || composedSets(rocks),
 		usesRocks: rocksOpened || (engineOverride ? engineOverride !== 'lmdb' : !(installsLmdb && writesLmdb)),
 		blankRocksOverride: overridesWithoutCodec(cliArgs[rocks]) || overridesWithoutCodec(composedValue(rocks)),
 	});
@@ -1333,15 +1336,15 @@ function rootCompressionRecordPath(): string {
 	return join(rootPath, ROOT_COMPRESSION_RECORD_FILE);
 }
 
-function recordRootCompression(): void {
+function recordRootCompression(replace: boolean): void {
 	const path = rootCompressionRecordPath();
-	// A retry keeps the first install's record: the file now holds what that install wrote
-	if (pathExists(path)) return;
+	// A retry keeps the first record: the file now holds what that attempt's install or setup wrote
+	if (!replace && pathExists(path)) return;
 	try {
 		mkdirSync(rootPath, { recursive: true });
 		atomicWriteFile(path, rootCompressionRecord(hdbConfig), { durable: true, ownerOnly: true });
 	} catch (error) {
-		throw new Error(`Could not record this root's compression settings at ${path}, so the clone cannot install`, {
+		throw new Error(`Could not record this root's compression settings at ${path}, so the clone cannot start`, {
 			cause: error,
 		});
 	}

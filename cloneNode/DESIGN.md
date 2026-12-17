@@ -80,9 +80,12 @@ and the workers restarted under that file cannot reopen the families the main th
 must resolve one codec, and `createConfigFile` starts from core's defaults rather than the install template, so a
 template's setting reaches the file only as one of the clone's own layers. Install writes over the root's config file
 (and a template that is that file), so before its first install the clone keeps that file's compression values with the
-root, durably and once, where a retry finds them whatever happened to the clone attempt, until the clone completes; a
-root without that record was installed by something else, and its file cannot tell a chosen compression from a staged
-or default one, so the clone takes the leader's and the stop catches a running codec that differs. Setup re-reads the
+root, durably and once, where a retry finds them whatever happened to the clone attempt, until the clone completes. A
+forced reclone of a completed clone records its file the same way: that node chose or accepted those values, and its
+files are written under them. A root without that record was installed by something else, and its file cannot tell a
+chosen compression from a staged or default one, so the clone takes the leader's and the stop catches a running codec
+that differs. `createConfigFile` keeps `HARPER_DEFAULT_CONFIG`'s paths over the clone's args, so the
+`HARPER_*_CONFIG` composition is the clone's highest own layer. Setup re-reads the
 leader's config but writes compression from the copy install was staged from, so the file names the codec the process
 opened. The config the clone writes says `cloned: false` until the clone completes, so a forced reclone that dies in
 setup runs it again.
