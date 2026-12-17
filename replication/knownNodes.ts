@@ -129,10 +129,14 @@ function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
 function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdate: boolean) {
 	if (recordUpdate == null || typeof recordUpdate !== 'object' || recordUpdate.ca != null) return recordUpdate;
 	// not a record: core rejects it, and a spread copy would hide that
-	if (Array.isArray(recordUpdate) || ArrayBuffer.isView(recordUpdate)) return recordUpdate;
+	if (Array.isArray(recordUpdate) || ArrayBuffer.isView(recordUpdate) || recordUpdate instanceof ArrayBuffer)
+		return recordUpdate;
 	if (!fullUpdate && !('ca' in recordUpdate) && !('ca_info' in recordUpdate)) return recordUpdate;
 	// no catch: a write that cannot tell whether it would erase a ca must not go ahead
 	const storedRecord = store.getSync(id);
+	// null is a tombstone as well as a misread, and a removed peer must be addable again (probeNodeRow)
+	if (storedRecord != null && !isValidNodeRecord(storedRecord))
+		throw new ServerError(`The hdb_nodes row of ${id} did not decode, so a write without a ca could erase its ca`);
 	if (storedRecord?.ca == null) return recordUpdate;
 	// ca_info describes ca, so it is kept with it
 	const kept = { ca: storedRecord.ca, ca_info: storedRecord.ca_info };

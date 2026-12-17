@@ -106,6 +106,26 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 
 	it('leaves a body that is not a record for core to refuse', async () => {
 		await assert.rejects(async () => getHDBNodeTable().put(PEER, Buffer.from('not a record')));
+		await assert.rejects(async () => getHDBNodeTable().put(PEER, new ArrayBuffer(8)));
+		assert.strictEqual(stored().ca, CA);
+	});
+
+	it('refuses a ca-less write when the stored row is present but decodes to no record', async () => {
+		const store = getHDBNodeTable().primaryStore;
+		const getSync = store.getSync;
+		for (const misread of [[], { url: URL }]) {
+			store.getSync = function (id, ...rest) {
+				return id === PEER ? misread : getSync.call(this, id, ...rest);
+			};
+			try {
+				await assert.rejects(
+					async () => getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL }),
+					/did not decode/
+				);
+			} finally {
+				store.getSync = getSync;
+			}
+		}
 		assert.strictEqual(stored().ca, CA);
 	});
 
