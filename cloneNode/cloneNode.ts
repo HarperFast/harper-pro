@@ -33,6 +33,7 @@ import {
 	DATABASES_DIR_NAME,
 	CONFIG_PARAM_MAP,
 	HARPER_CONFIG_FILE,
+	INSTALL_PROMPTS,
 	LICENSE_KEY_DIR_NAME,
 	JWT_ENUM,
 	SYSTEM_TABLE_NAMES,
@@ -56,10 +57,11 @@ import {
 import { createBackoff } from '../replication/backoff.ts';
 import { composeClonedConfigArgs } from './clonedConfig.ts';
 import {
-	assertSupportedRocksCodec,
+	CloneCodecRefusedError,
 	codecEnvToStage,
 	codecMismatchMessage,
 	configuredRocksCodec,
+	withClonedCompression,
 } from './storageCodec.ts';
 import {
 	isExplicitDatabaseSubscription,
@@ -207,6 +209,7 @@ const usingCertAuth: boolean = !(leaderUsername && leaderPassword) && !leaderTok
 let harperLogger: any;
 let leaderReplicationURL: string;
 let hdbConfig: Record<string, any> = {};
+let installTemplate: Record<string, any> = {};
 let freshClone: boolean = false;
 let shardRecord: Pick<SyncStartedMarker, 'shardAware' | 'shard' | 'shardedDatabases'> = {};
 const copyFailures = new Map<string, { count: number; message: string }>();
@@ -288,11 +291,14 @@ export async function cloneNode(): Promise<void> {
 	const systemDBPath: string = getDBPath(SYSTEM_SCHEMA_NAME);
 	const systemExists: boolean = pathExists(systemDBPath);
 	const installing = freshClone || !systemExists;
-	// Cannot reach the leader with certificate auth before Harper starts: that identity is in the system database
+	if (installing) installTemplate = readInstallTemplate();
+	// Certificate auth cannot reach the leader before Harper starts: that identity is in the system database
 	let codecEnv: Record<string, string> = {};
+	let leaderConfigSnapshot: Record<string, any> | undefined;
 	if (!usingCertAuth && installing) {
-		// RocksDB keeps the codec of its first open for the whole process, so install opens under the cloned settings
-		codecEnv = codecEnvToStage(clonedConfigArgs(await requestLeaderConfiguration()), installerReadsSetting);
+		// RocksDB keeps the codec of its first open for the whole process
+		leaderConfigSnapshot = await requestLeaderConfiguration();
+		codecEnv = codecEnvToStage(clonedConfigArgs(leaderConfigSnapshot, false), installerReadsSetting);
 	} else if (!usingCertAuth && !resumeMarker) {
 		// Request to leader to verify connectivity and credentials before proceeding with clone
 		await leaderRequest({ operation: OPERATIONS_ENUM.GET_STATUS });
@@ -352,7 +358,7 @@ export async function cloneNode(): Promise<void> {
 			// returns success-with-warning. Replay is cheap and safe — ensureNode upserts by node name,
 			// and a base copy already running resumes from its durable cursor rather than restarting.
 			writeSyncStartedMarker({ startedAt: syncStartedAt, replicationEstablished: false });
-			await establishReplicationSetup(syncStartedAt, resumeMarker);
+			await establishReplicationSetup(syncStartedAt, resumeMarker, leaderConfigSnapshot);
 			writeSyncStartedMarker({
 				startedAt: syncStartedAt,
 				replicationEstablished: true,
@@ -385,9 +391,10 @@ export async function cloneNode(): Promise<void> {
 		// copy ends the attempt like a missing JWT key; other setup failures keep it for a restart to resume.
 		// A refusal has nothing to resume, and a restart may be days away, so it must not inherit this attempt's
 		// ceiling; only an older binary's marker stays, since it is what makes the next start refuse too.
-		if (err instanceof CloneShardRefusedError && shardRecord.shardAware) clearSyncStartedMarker();
+		const refused = err instanceof CloneShardRefusedError || err instanceof CloneCodecRefusedError;
+		if (refused && shardRecord.shardAware) clearSyncStartedMarker();
 		await stopUnfinishedClone(`Clone from leader node ${leaderURL} failed during setup (${err})`, {
-			keepAttempt: !(err instanceof ApplicationCloneError || err instanceof CloneShardRefusedError),
+			keepAttempt: !(err instanceof ApplicationCloneError || refused),
 		});
 		return;
 	}
@@ -458,14 +465,18 @@ export async function cloneNode(): Promise<void> {
  * Must never be repeated once that succeeds (component re-extract, `npm install`, and a
  * `restartWorkers` that would tear down the replication just resumed). Failures throw uncaught.
  */
-async function establishReplicationSetup(syncStartedAt: number, priorMarker?: SyncStartedMarker): Promise<void> {
+async function establishReplicationSetup(
+	syncStartedAt: number,
+	priorMarker?: SyncStartedMarker,
+	leaderConfigSnapshot?: Record<string, any>
+): Promise<void> {
 	// Test hook: appends one line per invocation so a resume test can assert this ran exactly once
 	// across a restart. Without it the resume tests pass either way — a replayed setup also converges,
 	// so convergence alone proves nothing about whether the marker was honoured.
 	const traceFile = process.env.CLONE_SETUP_TRACE_FILE;
 	if (traceFile) appendFileSync(traceFile, `${Date.now()}\n`);
 
-	const leaderConfigData = await requestLeaderConfiguration();
+	const leaderConfigData = leaderConfigSnapshot ?? (await requestLeaderConfiguration());
 	const leaderStatus = await leaderClusterStatus();
 	const { databases: shardedDatabases, maps } = await readLeaderShardMaps(leaderStatus);
 	const { shard, description } = resolveShard(leaderConfigData, leaderStatus, maps, priorMarker);
@@ -477,8 +488,9 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	shardRecord = { shardAware: true, shard, shardedDatabases };
 	writeSyncStartedMarker({ startedAt: syncStartedAt, replicationEstablished: false });
 
-	const clonedConfig = cloneConfig(leaderConfigData, shard);
-	await assertRunningCodecMatchesConfig();
+	const rocksOpened = await rocksDatabasesOpened();
+	const clonedConfig = cloneConfig(leaderConfigData, shard, rocksOpened);
+	if (rocksOpened) await assertRunningCodecMatchesConfig();
 	const { registerConfirmationDefaults } = await import('../replication/knownNodes.ts');
 	const { recordLocksConfiguredFrom } = await import('../replication/recordLockConfig.ts');
 	// an environment overlay was already in this thread's settings at startup; the leader's value was not
@@ -1258,49 +1270,72 @@ async function installLeaderShardMaps(maps: any[]): Promise<void> {
 	}
 }
 
-function cloneConfig(leaderConfigData: Record<string, any>, shard: number | undefined): Record<string, any> {
+function cloneConfig(
+	leaderConfigData: Record<string, any>,
+	shard: number | undefined,
+	rocksOpened: boolean
+): Record<string, any> {
 	log('Cloning config from leader');
-	const configData = clonedConfigArgs(leaderConfigData);
+	const configData = clonedConfigArgs(leaderConfigData, rocksOpened);
 	if (shard !== undefined) configData[CONFIG_PARAMS.REPLICATION_SHARD] = shard;
-	if (!installerReadsSetting(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION))
-		assertSupportedRocksCodec(configData[CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION]);
 
 	// Write final configuration to file
 	createConfigFile(configData, true);
 	return configData;
 }
 
-function clonedConfigArgs(leaderConfigData: Record<string, any>): Record<string, any> {
+function clonedConfigArgs(leaderConfigData: Record<string, any>, rocksOpened: boolean): Record<string, any> {
 	const nodeArgs: Record<string, any> = { rootpath: rootPath, node_hostname: nodeHostname };
 	if (replicationPort) nodeArgs[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
 	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
-	return composeClonedConfigArgs(leaderConfigData, hdbConfig, nodeArgs, cliArgs);
+	const configData = composeClonedConfigArgs(leaderConfigData, hdbConfig, nodeArgs, cliArgs);
+	const newDatabaseEngine =
+		process.env.HARPER_STORAGE_ENGINE || configData[CONFIG_PARAMS.STORAGE_ENGINE] || composedConfig.storage?.engine;
+	return withClonedCompression(configData, flattenConfig(leaderConfigData), [installTemplate, hdbConfig, cliArgs], {
+		ownElsewhere:
+			composedConfig.storage?.compression !== undefined || composedConfig.storage?.rocks?.compression !== undefined,
+		usesRocks: rocksOpened || newDatabaseEngine !== 'lmdb',
+	});
 }
 
-/** Whether a layer `install()` reads itself sets `param`: a CLI argument, an environment variable or `HARPER_*_CONFIG`. */
+/** The `HDB_CONFIG` template an install this boot reads; the config the clone writes afterwards does not start from it. */
+function readInstallTemplate(): Record<string, any> {
+	const templatePath = assignCMDENVVariables([INSTALL_PROMPTS.HDB_CONFIG])[INSTALL_PROMPTS.HDB_CONFIG];
+	if (!templatePath) return {};
+	try {
+		return flattenConfig(yaml.parse(readFileSync(templatePath, 'utf8')) ?? {});
+	} catch (err) {
+		log(`Could not read the install template ${templatePath}: ${err}`, 'error');
+		return {};
+	}
+}
+
 function installerReadsSetting(param: string): boolean {
-	if (assignCMDENVVariables([param], true)[param] !== undefined) return true;
+	if (assignCMDENVVariables([param], true)[param] !== undefined || installTemplate[param] !== undefined) return true;
 	let value: any = composedConfig;
 	for (const key of param.split('_')) value = value?.[key];
 	return value !== undefined;
 }
 
+async function rocksDatabasesOpened(): Promise<boolean> {
+	const { databases, databaseStorageEngines } = await import('../core/resources/databases.js');
+	const opened = [SYSTEM_SCHEMA_NAME, ...Object.keys(databases)]; // system is not enumerable
+	return opened.some((name) => databaseStorageEngines(name).has('rocksdb'));
+}
+
 /**
- * Runs before this node creates a user database or joins the leader, either of which would write under the codec
- * RocksDB fixed for the process at its first open rather than the one the config now names.
+ * Before this node creates a user database or joins the leader, either of which would write under the codec RocksDB
+ * fixed for the process at its first open rather than the one the config now names.
  */
 async function assertRunningCodecMatchesConfig(): Promise<void> {
-	const { databases, databaseStorageEngines, getRocksCompression, toRocksCompression } =
-		await import('../core/resources/databases.js');
-	const opened = [SYSTEM_SCHEMA_NAME, ...Object.keys(databases)]; // system is not enumerable
-	if (!opened.some((name) => databaseStorageEngines(name).has('rocksdb'))) return;
+	const { getRocksCompression, toRocksCompression } = await import('../core/resources/databases.js');
 	const running = getRocksCompression();
 	const configured = configuredRocksCodec(
 		envMgr.get(CONFIG_PARAMS.STORAGE_COMPRESSION),
 		envMgr.get(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION),
 		toRocksCompression
 	);
-	if (running !== configured) throw new Error(codecMismatchMessage(running, configured));
+	if (running !== configured) throw new CloneCodecRefusedError(codecMismatchMessage(running, configured));
 }
 
 /**

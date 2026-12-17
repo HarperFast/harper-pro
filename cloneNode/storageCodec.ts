@@ -4,23 +4,74 @@ import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
 const COMPRESSION = CONFIG_PARAMS.STORAGE_COMPRESSION;
 const ROCKS_COMPRESSION = CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION;
 
-/** `storage.rocks.compression` as core's `readRocksCompressionConfig` reads it: trimmed, lower-cased, blank as unset. */
-export function explicitRocksCodec(value: unknown): string | undefined {
-	if (value === undefined || value === null) return undefined;
+/** Nothing of the clone's setup is kept: a restart starts it over under the codec the configuration names. */
+export class CloneCodecRefusedError extends Error {}
+
+const isCompressionParam = (param: string) => param === COMPRESSION || param.startsWith(COMPRESSION + '_');
+const isSet = (value: unknown) => value !== undefined && value !== null;
+const setsCompression = (layer: Record<string, any>) =>
+	Object.keys(layer).some((param) => isCompressionParam(param) && isSet(layer[param]));
+
+/** An object-form setting reaches a flat config as its leaves. */
+function compressionLeaves(layer: Record<string, any>): Record<string, any> {
+	const leaves: Record<string, any> = {};
+	for (const [param, value] of Object.entries(layer)) {
+		const isNonArrayObject = typeof value === 'object' && !Array.isArray(value);
+		if (isCompressionParam(param) && isSet(value) && !isNonArrayObject) leaves[param] = value;
+	}
+	return leaves;
+}
+
+function explicitRocksCodec(value: unknown): string | undefined {
+	if (!isSet(value)) return undefined;
 	return String(value).trim().toLowerCase() || undefined;
 }
 
 /** A config naming a codec this build lacks cannot open its system database, so it must never be written. */
-export function assertSupportedRocksCodec(value: unknown): void {
-	const codec = explicitRocksCodec(value);
-	if (codec && !supportedCompression.includes(codec)) {
-		throw new Error(
-			`The cloned storage.rocks.compression "${codec}" is not available in this build of @harperfast/rocksdb-js (supported: ${supportedCompression.join(', ')}); set storage.rocks.compression on this node`
-		);
-	}
+function assertLeaderCodecOpens(value: unknown): void {
+	if (!isSet(value)) return;
+	const codec = typeof value === 'string' ? explicitRocksCodec(value) : value;
+	if (codec === undefined || supportedCompression.includes(codec as string)) return;
+	throw new CloneCodecRefusedError(
+		`The leader's storage.rocks.compression ${typeof codec === 'string' ? JSON.stringify(codec) : `(a ${typeof codec})`} ` +
+			`is not available in this build of @harperfast/rocksdb-js (supported: ${supportedCompression.join(', ')}); ` +
+			'set storage.rocks.compression on this node'
+	);
 }
 
-/** Whether a flat config enables `storage.compression`, as the value the config file ends up holding; undefined when unset. */
+/**
+ * Replaces the compression settings of `configArgs`: this node's own when any of its layers sets either one, else the
+ * leader's as a whole. A leader file without `storage.compression` runs it disabled, while the clone's install
+ * template enables it, so that absence is written as `false`. `ownLayers` are flat configs, lowest precedence first;
+ * `ownElsewhere` is a layer core applies to both the install and the written file itself.
+ */
+export function withClonedCompression(
+	configArgs: Record<string, any>,
+	leaderArgs: Record<string, any>,
+	ownLayers: Record<string, any>[],
+	{ ownElsewhere, usesRocks }: { ownElsewhere: boolean; usesRocks: boolean }
+): Record<string, any> {
+	const result: Record<string, any> = {};
+	for (const [param, value] of Object.entries(configArgs)) {
+		if (!isCompressionParam(param) && param !== ROCKS_COMPRESSION) result[param] = value;
+	}
+	if (ownElsewhere || ownLayers.some((layer) => setsCompression(layer) || isSet(layer[ROCKS_COMPRESSION]))) {
+		for (const layer of ownLayers) {
+			if (setsCompression(layer)) {
+				for (const param of Object.keys(result)) if (isCompressionParam(param)) delete result[param];
+				Object.assign(result, compressionLeaves(layer));
+			}
+			if (isSet(layer[ROCKS_COMPRESSION])) result[ROCKS_COMPRESSION] = layer[ROCKS_COMPRESSION];
+		}
+		return result;
+	}
+	if (usesRocks) assertLeaderCodecOpens(leaderArgs[ROCKS_COMPRESSION]);
+	Object.assign(result, compressionLeaves(leaderArgs));
+	if (isSet(leaderArgs[ROCKS_COMPRESSION])) result[ROCKS_COMPRESSION] = leaderArgs[ROCKS_COMPRESSION];
+	if (!setsCompression(leaderArgs)) result[COMPRESSION] = false;
+	return result;
+}
+
 function compressionEnabled(configArgs: Record<string, any>): boolean | undefined {
 	if (Object.hasOwn(configArgs, COMPRESSION)) {
 		const value = configArgs[COMPRESSION];
@@ -28,15 +79,11 @@ function compressionEnabled(configArgs: Record<string, any>): boolean | undefine
 		const word = value.trim().toLowerCase();
 		return word !== '' && word !== 'false';
 	}
-	// only the leaves of an object-form setting ({ dictionary, threshold }) are copied, and that form is enabled
-	if (Object.keys(configArgs).some((param) => param.startsWith(COMPRESSION + '_'))) return true;
+	if (Object.keys(configArgs).some(isCompressionParam)) return true;
 	return undefined;
 }
 
-/**
- * The environment that has `install()` open the first database under the codec settings `clonedArgs` will write to
- * this node's config. A setting a layer `install()` reads itself sets is left to that layer.
- */
+/** The environment that has `install()` open its first database under the settings `clonedArgs` will write. */
 export function codecEnvToStage(
 	clonedArgs: Record<string, any>,
 	installerReads: (param: string) => boolean
@@ -47,17 +94,13 @@ export function codecEnvToStage(
 		if (enabled !== undefined) staged[COMPRESSION.toUpperCase()] = String(enabled);
 	}
 	if (!installerReads(ROCKS_COMPRESSION)) {
-		assertSupportedRocksCodec(clonedArgs[ROCKS_COMPRESSION]);
 		const codec = explicitRocksCodec(clonedArgs[ROCKS_COMPRESSION]);
 		if (codec) staged[ROCKS_COMPRESSION.toUpperCase()] = codec;
 	}
 	return staged;
 }
 
-/**
- * The codec a config with these settings opens RocksDB under, resolved as core's `readDatabaseCodec` does. Takes core's
- * `toRocksCompression` so this module does not load core's database layer.
- */
+/** Resolved as core's `readDatabaseCodec` does; takes its `toRocksCompression` so this module does not load the database layer. */
 export function configuredRocksCodec(
 	compression: unknown,
 	rocksCompression: unknown,
@@ -69,8 +112,8 @@ export function configuredRocksCodec(
 export function codecMismatchMessage(running: unknown, configured: unknown): string {
 	return (
 		`This node opened its databases with RocksDB compression '${running ?? 'default'}', but its configuration names ` +
-		`'${configured ?? 'default'}'. Restart Harper to continue the clone under '${configured ?? 'default'}'; files ` +
-		`already written keep '${running ?? 'default'}'. To write every file under it, set storage.compression on this ` +
-		'node before its first start.'
+		`'${configured ?? 'default'}'. Restart the Harper process (restarting its threads is not enough) to clone under ` +
+		`'${configured ?? 'default'}'; files already written keep '${running ?? 'default'}'. To write every file under ` +
+		'it, set storage.compression on this node before its first start.'
 	);
 }

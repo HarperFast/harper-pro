@@ -1,8 +1,4 @@
-/**
- * harper-pro#1547: a clone opens RocksDB under the codec its configuration names. RocksDB's codec is fixed for the
- * process at the first open, so a token clone has to adopt the leader's `storage.compression` before it installs; a
- * clone that opened under another codec stops before it creates a user database or joins replication.
- */
+// harper-pro#1547
 import { suite, test, before, after } from 'node:test';
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -23,7 +19,6 @@ const nodeConfig = (hostname, extra = {}) => ({
 	...extra,
 });
 
-/** The `compression=` setting of every column family in every OPTIONS file of `database`, which must have some. */
 function codecsOf(node, database) {
 	const directory = join(node.dataRootDir, 'database', database);
 	const codecs = new Set();

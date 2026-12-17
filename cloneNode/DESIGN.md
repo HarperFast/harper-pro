@@ -62,17 +62,22 @@ came from an older binary: setup replays, and a shard only in its config file is
 
 ## A clone opens RocksDB under the codec its configuration names
 
-**Invariant.** A clone writes under the RocksDB codec its written config names. Core fixes one codec for the process at
-the first open (`getRocksCompression`), so a credential or token clone that installs hands `install()` the codec
-settings its cloned config will carry, and a clone whose running codec still differs once that config is written stops
-setup before it creates a user database or joins the leader.
+**Invariant.** A clone writes under the RocksDB codec its written config names. Its compression settings are its own
+when any of its layers sets one (install template, config file, CLI or environment, `HARPER_*_CONFIG`), else the
+leader's as a whole, a leader file without `storage.compression` written as `false` since that leader runs it
+disabled. Core fixes one codec for the process at the first open (`getRocksCompression`), so a credential or token
+clone that installs hands `install()` those settings, and a clone whose running codec still differs once the config is
+written stops before it creates a user database or calls `setNode()`. Subscriptions an existing root already had keep
+running. The stop is a refusal: it clears the sync marker and ends the attempt, so a restart starts setup over.
 
 **Why.** Cloning writes the leader's config after install and `main()` have opened the system database. Otherwise the
 first process writes every user database and all replicated data under the default codec while the file names
-another, and the workers restarted under that file cannot reopen the families the main thread holds. A certificate
-clone cannot ask the leader first, since its TLS identity is in `hdb_certificate`, so it relies on the stop; its system
-database keeps the first codec unless the node sets `storage.compression` before its first start.
+another, and the workers restarted under that file cannot reopen the families the main thread holds. Staging and the
+written file must resolve one codec, and `createConfigFile` starts from core's defaults rather than the install
+template, so a template's setting reaches the file only as one of the clone's own layers. A certificate clone cannot
+ask the leader first, since its TLS identity is in `hdb_certificate`, so it relies on the stop; its system database
+keeps the first codec unless the node sets `storage.compression` before its first start.
 
-**Where.** `cloneNode.ts` (`installHarper`, `installerReadsSetting`, `assertRunningCodecMatchesConfig`);
-`clonedConfig.ts` (`composeClonedConfigArgs`, which staging and `cloneConfig` share so they agree on precedence);
-`storageCodec.ts`. Tests: `unitTests/cloneNode/storageCodec.test.mjs`, `integrationTests/cloneNode/cloneCompression.test.mjs`.
+**Where.** `storageCodec.ts` (`withClonedCompression`, `CloneCodecRefusedError`); `cloneNode.ts` (`clonedConfigArgs`,
+which staging and `cloneConfig` share, `installerReadsSetting`, `assertRunningCodecMatchesConfig`). Tests:
+`unitTests/cloneNode/storageCodec.test.mjs`, `integrationTests/cloneNode/cloneCompression.test.mjs`.
