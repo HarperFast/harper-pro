@@ -60,8 +60,11 @@ import {
 	CloneCodecRefusedError,
 	codecEnvToStage,
 	codecMismatchMessage,
+	compressionSettings,
 	configuredRocksCodec,
+	setsSetting,
 	withClonedCompression,
+	withoutInstalledCompression,
 } from './storageCodec.ts';
 import {
 	isExplicitDatabaseSubscription,
@@ -210,6 +213,7 @@ let harperLogger: any;
 let leaderReplicationURL: string;
 let hdbConfig: Record<string, any> = {};
 let installTemplate: Record<string, any> = {};
+let installedCompression: Record<string, any> | undefined;
 let freshClone: boolean = false;
 let shardRecord: Pick<SyncStartedMarker, 'shardAware' | 'shard' | 'shardedDatabases'> = {};
 const copyFailures = new Map<string, { count: number; message: string }>();
@@ -267,6 +271,7 @@ export async function cloneNode(): Promise<void> {
 		return main();
 	}
 	startCloneAttempt();
+	hdbConfig = withoutInstalledCompression(hdbConfig, installedCompression);
 
 	// A marker means a previous start completed setup and began the sync wait; setup must not be
 	// repeated (full app re-install, worker restart under resumed replication). forceClone overrides,
@@ -305,6 +310,7 @@ export async function cloneNode(): Promise<void> {
 	}
 	if (installing) {
 		await installHarper(codecEnv);
+		recordInstalledCompression();
 	}
 
 	// Custody clone gate (#166): latch BEFORE Harper starts (and on every clone-mode boot, resume
@@ -1290,10 +1296,10 @@ function clonedConfigArgs(leaderConfigData: Record<string, any>, rocksOpened: bo
 	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
 	const configData = composeClonedConfigArgs(leaderConfigData, hdbConfig, nodeArgs, cliArgs);
 	const newDatabaseEngine =
-		process.env.HARPER_STORAGE_ENGINE || configData[CONFIG_PARAMS.STORAGE_ENGINE] || composedConfig.storage?.engine;
+		process.env.HARPER_STORAGE_ENGINE || composedConfig.storage?.engine || configData[CONFIG_PARAMS.STORAGE_ENGINE];
 	return withClonedCompression(configData, flattenConfig(leaderConfigData), [installTemplate, hdbConfig, cliArgs], {
 		ownElsewhere:
-			composedConfig.storage?.compression !== undefined || composedConfig.storage?.rocks?.compression !== undefined,
+			composedSets(CONFIG_PARAMS.STORAGE_COMPRESSION) || composedSets(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION),
 		usesRocks: rocksOpened || newDatabaseEngine !== 'lmdb',
 	});
 }
@@ -1310,11 +1316,43 @@ function readInstallTemplate(): Record<string, any> {
 	}
 }
 
+/** The template yields to this node's config file, which the clone writes over it. */
 function installerReadsSetting(param: string): boolean {
-	if (assignCMDENVVariables([param], true)[param] !== undefined || installTemplate[param] !== undefined) return true;
+	const cliEnvArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
+	if (setsSetting(cliEnvArgs, param) || composedSets(param)) return true;
+	return setsSetting(installTemplate, param) && !setsSetting(hdbConfig, param);
+}
+
+function composedSets(param: string): boolean {
 	let value: any = composedConfig;
 	for (const key of param.split('_')) value = value?.[key];
-	return value !== undefined;
+	return value !== undefined && value !== null;
+}
+
+/**
+ * Kept with the attempt, so a retry tells the values install wrote from staging or core's defaults apart from this
+ * node's own, which its config file holds alike.
+ */
+function recordInstalledCompression(): void {
+	const path = cloneAttemptPath();
+	const temporaryPath = `${path}.${process.pid}.tmp`;
+	const ownSetting = (param: string) => installerReadsSetting(param) || setsSetting(hdbConfig, param);
+	try {
+		const installedConfig = yaml.parse(readFileSync(join(rootPath, HARPER_CONFIG_FILE), 'utf8')) ?? {};
+		const installed = compressionSettings(flattenConfig(installedConfig));
+		const marker = JSON.parse(readFileSync(path, 'utf8'));
+		marker.installedCompression = Object.fromEntries(
+			Object.entries(installed).filter(
+				([param]) =>
+					!ownSetting(param === CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION ? param : CONFIG_PARAMS.STORAGE_COMPRESSION)
+			)
+		);
+		writeFileSync(temporaryPath, JSON.stringify(marker), { encoding: 'utf8', mode: 0o600 });
+		renameSync(temporaryPath, path);
+	} catch (err) {
+		rmSync(temporaryPath, { force: true });
+		log(`Could not record the installed compression settings with the clone attempt: ${err}`, 'error');
+	}
 }
 
 async function rocksDatabasesOpened(): Promise<boolean> {
@@ -1639,7 +1677,8 @@ function cloneAttemptPath(): string {
 function startCloneAttempt(): void {
 	delete process.env[CLONE_COMPLETED_AT_ENV];
 	const path = cloneAttemptPath();
-	let persistedMarker: { attemptId?: unknown; leaderHost?: unknown; completedAt?: unknown } | undefined;
+	let persistedMarker:
+		{ attemptId?: unknown; leaderHost?: unknown; completedAt?: unknown; installedCompression?: unknown } | undefined;
 	let persistedLeaderHost: string | undefined;
 	if (pathExists(path)) {
 		try {
@@ -1662,6 +1701,8 @@ function startCloneAttempt(): void {
 		log(`Could not derive the leader host from ${leaderURL}: ${error}`, 'error');
 	}
 	let attemptId = forceClone ? undefined : reusableCloneAttemptId(persistedMarker, leaderHost);
+	const { installedCompression: recorded } = persistedMarker ?? {};
+	if (attemptId && recorded && typeof recorded === 'object') installedCompression = recorded;
 	if (!attemptId) {
 		attemptId = randomBytes(16).toString('hex');
 		const temporaryPath = `${path}.${process.pid}.tmp`;

@@ -6,13 +6,18 @@ import {
 	CloneCodecRefusedError,
 	codecEnvToStage,
 	codecMismatchMessage,
+	compressionSettings,
 	configuredRocksCodec,
+	setsSetting,
 	withClonedCompression,
+	withoutInstalledCompression,
 } from '#src/cloneNode/storageCodec';
 
 const nothingRead = () => false;
 const compressionOf = (args) =>
-	Object.fromEntries(Object.entries(args).filter(([param]) => param.startsWith('storage_')));
+	Object.fromEntries(
+		Object.entries(args).filter(([param, value]) => param.startsWith('storage_') && typeof value !== 'object')
+	);
 /** What cloneNode composes: this node's layers are flat, as `flattenConfig` leaves its config file. */
 function cloned(leaderStorage, { template = {}, local = {}, cli = {}, ownElsewhere = false, usesRocks = true } = {}) {
 	const leader = { rootPath: '/leader', storage: leaderStorage };
@@ -86,6 +91,47 @@ describe('clone storage codec', () => {
 			assert.strictEqual(lmdb.storage_rocks_compression, 'no-such-codec');
 			const own = cloned({ rocks: { compression: 'no-such-codec' } }, { cli: { storage_compression: true } });
 			assert.deepStrictEqual(compressionOf(own), { storage_compression: true });
+		});
+	});
+
+	describe('setsSetting', () => {
+		it('counts either form of storage.compression and treats null as unset', () => {
+			const objectForm = flattenConfig({ storage: { compression: { threshold: 1000 } } });
+			assert.strictEqual(setsSetting(objectForm, 'storage_compression'), true);
+			assert.strictEqual(setsSetting({ storage_compression: false }, 'storage_compression'), true);
+			assert.strictEqual(setsSetting(flattenConfig({ storage: { compression: null } }), 'storage_compression'), false);
+			assert.strictEqual(setsSetting(objectForm, 'storage_rocks_compression'), false);
+			assert.strictEqual(setsSetting({ storage_rocks_compression: null }, 'storage_rocks_compression'), false);
+			assert.strictEqual(setsSetting({ storage_rocks_compression: 'none' }, 'storage_rocks_compression'), true);
+		});
+	});
+
+	describe('withoutInstalledCompression', () => {
+		const installedFile = flattenConfig({ storage: { compression: true, rocks: { compression: 'lz4' } } });
+		const installed = compressionSettings(installedFile);
+
+		it('drops the settings install wrote, so a retried clone takes the leader settings', () => {
+			const local = withoutInstalledCompression(installedFile, installed);
+			assert.deepStrictEqual(compressionOf(local), {});
+			assert.deepStrictEqual(compressionOf(cloned({ compression: false }, { local })), { storage_compression: false });
+		});
+
+		it('keeps a setting changed since install, or one install did not record', () => {
+			const edited = { ...installedFile, storage_compression: false };
+			assert.deepStrictEqual(compressionOf(withoutInstalledCompression(edited, installed)), {
+				storage_compression: false,
+			});
+			const rocksOnly = { storage_rocks_compression: 'lz4' };
+			assert.deepStrictEqual(compressionOf(withoutInstalledCompression(installedFile, rocksOnly)), {
+				storage_compression: true,
+			});
+			assert.strictEqual(withoutInstalledCompression(installedFile, undefined), installedFile);
+		});
+
+		it('drops an object-form setting whole', () => {
+			const objectFile = flattenConfig({ storage: { compression: { threshold: 1000 } } });
+			const local = withoutInstalledCompression(objectFile, compressionSettings(objectFile));
+			assert.strictEqual(setsSetting(local, 'storage_compression'), false);
 		});
 	});
 
