@@ -63,25 +63,25 @@ came from an older binary: setup replays, and a shard only in its config file is
 ## A clone opens RocksDB under the codec its configuration names
 
 **Invariant.** A clone writes under the RocksDB codec its written config names. Its compression settings are its own
-when any of its layers sets one (install template, config file, CLI or environment, `HARPER_*_CONFIG`), else the
-leader's as a whole, a leader file without `storage.compression` written as `false` since that leader runs it
-disabled. Core fixes one codec for the process at the first open (`getRocksCompression`), so a credential or token
-clone that installs hands `install()` those settings, and a clone whose running codec still differs once the config is
-written stops before it creates a user database or calls `setNode()`. Writes an existing root could already make (its
-subscriptions, direct operations) keep the running codec until the restart. The stop clears the sync marker and ends
-the attempt, so the restart runs setup again.
+when one of its layers sets one (install template, CLI or environment, `HARPER_*_CONFIG`, or a config file present
+before the clone's install), else the leader's as a whole, a leader file without `storage.compression` written as
+`false` since that leader runs it disabled. Core fixes one codec for the process at the first open
+(`getRocksCompression`), so a credential or token clone that installs hands `install()` those settings, and a clone
+whose running codec still differs once the config is written stops before it creates a user database or calls
+`setNode()`. Writes an existing root could already make (its subscriptions, direct operations) keep the running codec
+until the restart. Once Harper is running the stop clears the sync marker and ends the attempt, so the restart runs
+setup again; before install, a leader codec this build lacks exits the process.
 
 **Why.** Cloning writes the leader's config after install and `main()` have opened the system database. Otherwise the
 first process writes every user database and all replicated data under the default codec while the file names
 another, and the workers restarted under that file cannot reopen the families the main thread holds. Staging and the
 written file must resolve one codec, and `createConfigFile` starts from core's defaults rather than the install
-template, so a template's setting reaches the file only as one of the clone's own layers. Install writes staged or
-default values into the same file an operator edits, so the attempt marker records them (`installedCompression`) and a
-retried clone does not read them back as its own. A certificate clone cannot ask the leader first, since its TLS
-identity is in `hdb_certificate`, so it relies on the stop; its system database keeps the first codec unless the node
-sets `storage.compression` before its first start.
+template, so a template's setting reaches the file only as one of the clone's own layers. An existing root's file was
+written by an earlier install, a retried clone's included, so it cannot tell a chosen compression from a staged or
+default one; the clone takes the leader's and the stop catches a running codec that differs. A certificate clone
+cannot ask the leader first, since its TLS identity is in `hdb_certificate`, so it relies on the stop; its system
+database keeps the first codec unless the node sets `storage.compression` before its first start.
 
-**Where.** `storageCodec.ts` (`withClonedCompression`, `withoutInstalledCompression`, `CloneCodecRefusedError`);
-`cloneNode.ts` (`clonedConfigArgs`, which staging and `cloneConfig` share, `installerReadsSetting`,
-`recordInstalledCompression`, `assertRunningCodecMatchesConfig`). Tests: `unitTests/cloneNode/storageCodec.test.mjs`,
-`integrationTests/cloneNode/cloneCompression.test.mjs`.
+**Where.** `storageCodec.ts` (`withClonedCompression`, `CloneCodecRefusedError`); `cloneNode.ts` (`clonedConfigArgs`,
+which staging and `cloneConfig` share, `installerReadsSetting`, `assertRunningCodecMatchesConfig`). Tests:
+`unitTests/cloneNode/storageCodec.test.mjs`, `integrationTests/cloneNode/cloneCompression.test.mjs`.

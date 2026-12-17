@@ -4,7 +4,7 @@ import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
 const COMPRESSION = CONFIG_PARAMS.STORAGE_COMPRESSION;
 const ROCKS_COMPRESSION = CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION;
 
-/** Ends the clone attempt, so the next start runs setup again under the codec the configuration names. */
+/** Thrown once Harper is running, it ends the clone attempt, so the next start runs setup again. */
 export class CloneCodecRefusedError extends Error {}
 
 const isCompressionParam = (param: string) => param === COMPRESSION || param.startsWith(COMPRESSION + '_');
@@ -14,7 +14,9 @@ const setsCompression = (layer: Record<string, any>) =>
 
 /** Whether a flat config layer sets `storage.compression` (in either form) or `storage.rocks.compression`. */
 export function setsSetting(layer: Record<string, any>, param: string): boolean {
-	return param === ROCKS_COMPRESSION ? isSet(layer[ROCKS_COMPRESSION]) : setsCompression(layer);
+	return param === ROCKS_COMPRESSION
+		? explicitRocksCodec(layer[ROCKS_COMPRESSION]) !== undefined
+		: setsCompression(layer);
 }
 
 function compressionLeaves(layer: Record<string, any>): Record<string, any> {
@@ -24,34 +26,6 @@ function compressionLeaves(layer: Record<string, any>): Record<string, any> {
 		if (isCompressionParam(param) && isSet(value) && !isNonArrayObject) leaves[param] = value;
 	}
 	return leaves;
-}
-
-export function compressionSettings(layer: Record<string, any>): Record<string, any> {
-	const settings = compressionLeaves(layer);
-	if (isSet(layer[ROCKS_COMPRESSION])) settings[ROCKS_COMPRESSION] = layer[ROCKS_COMPRESSION];
-	return settings;
-}
-
-/**
- * `layer` without the settings a clone's own install wrote that are unchanged since: a retried clone reads its config
- * file back, and those values are the installer's, not this node's.
- */
-export function withoutInstalledCompression(
-	layer: Record<string, any>,
-	installed: Record<string, any> | undefined
-): Record<string, any> {
-	if (!installed) return layer;
-	const current = compressionSettings(layer);
-	const result = { ...layer };
-	const leaves = (settings: Record<string, any>) => Object.keys(settings).filter(isCompressionParam);
-	const unchanged =
-		leaves(current).length > 0 &&
-		leaves(current).length === leaves(installed).length &&
-		leaves(current).every((param) => current[param] === installed[param]);
-	if (unchanged) for (const param of Object.keys(result)) if (isCompressionParam(param)) delete result[param];
-	if (isSet(current[ROCKS_COMPRESSION]) && current[ROCKS_COMPRESSION] === installed[ROCKS_COMPRESSION])
-		delete result[ROCKS_COMPRESSION];
-	return result;
 }
 
 function explicitRocksCodec(value: unknown): string | undefined {
@@ -87,19 +61,19 @@ export function withClonedCompression(
 	for (const [param, value] of Object.entries(configArgs)) {
 		if (!isCompressionParam(param) && param !== ROCKS_COMPRESSION) result[param] = value;
 	}
-	if (ownElsewhere || ownLayers.some((layer) => setsCompression(layer) || isSet(layer[ROCKS_COMPRESSION]))) {
+	if (ownElsewhere || ownLayers.some((layer) => setsCompression(layer) || setsSetting(layer, ROCKS_COMPRESSION))) {
 		for (const layer of ownLayers) {
 			if (setsCompression(layer)) {
 				for (const param of Object.keys(result)) if (isCompressionParam(param)) delete result[param];
 				Object.assign(result, compressionLeaves(layer));
 			}
-			if (isSet(layer[ROCKS_COMPRESSION])) result[ROCKS_COMPRESSION] = layer[ROCKS_COMPRESSION];
+			if (setsSetting(layer, ROCKS_COMPRESSION)) result[ROCKS_COMPRESSION] = layer[ROCKS_COMPRESSION];
 		}
 		return result;
 	}
 	if (usesRocks) assertLeaderCodecOpens(leaderArgs[ROCKS_COMPRESSION]);
 	Object.assign(result, compressionLeaves(leaderArgs));
-	if (isSet(leaderArgs[ROCKS_COMPRESSION])) result[ROCKS_COMPRESSION] = leaderArgs[ROCKS_COMPRESSION];
+	if (setsSetting(leaderArgs, ROCKS_COMPRESSION)) result[ROCKS_COMPRESSION] = leaderArgs[ROCKS_COMPRESSION];
 	if (!setsCompression(leaderArgs)) result[COMPRESSION] = false;
 	return result;
 }
