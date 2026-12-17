@@ -128,19 +128,14 @@ function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
 
 function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdate: boolean) {
 	if (recordUpdate == null || typeof recordUpdate !== 'object' || recordUpdate.ca != null) return recordUpdate;
-	if (!fullUpdate && !('ca' in recordUpdate)) return recordUpdate;
-	let storedRecord: NodeRecord | undefined;
-	try {
-		storedRecord = store.getSync(id);
-	} catch (error) {
-		logger.warn?.(`Could not read the hdb_nodes row of ${id} to keep its ca`, error);
-		return recordUpdate;
-	}
-	if (typeof storedRecord?.ca !== 'string') return recordUpdate;
+	if (!fullUpdate && !('ca' in recordUpdate) && !('ca_info' in recordUpdate)) return recordUpdate;
+	// no catch: a write that cannot tell whether it would erase a ca must not go ahead
+	const storedRecord = store.getSync(id);
+	if (storedRecord?.ca == null) return recordUpdate;
 	// ca_info describes ca, so it is kept with it
 	const kept = { ca: storedRecord.ca, ca_info: storedRecord.ca_info };
-	// a patch may be the instance's own change set, whose identity the write tracks
-	return Object.isFrozen(recordUpdate) ? { ...recordUpdate, ...kept } : Object.assign(recordUpdate, kept);
+	// a full put's body may be the caller's and reused; a patch may be the instance's change set, whose identity the write tracks
+	return fullUpdate || Object.isFrozen(recordUpdate) ? { ...recordUpdate, ...kept } : Object.assign(recordUpdate, kept);
 }
 export { REPLICATION_SHARED_STATUS_SLOTS };
 export function getReplicationSharedStatus(
