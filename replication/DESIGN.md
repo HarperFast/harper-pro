@@ -221,6 +221,8 @@ Removal zeroes the buffer from the main thread in `onNodeUpdate(null)`, via `cle
 
 Schema (defined in that function): `name` (PK), `subscriptions[]`, `system_info`, `url`, `routes`, `ca`, `ca_info`, `replicates`, `revoked_certificates`, plus `__createdtime__` / `__updatedtime__`. `recordLockIncarnation` (harper-pro#438) is not a declared attribute and is no longer authoritative: the counter lives in `hdb_record_lock_node` (see the record-lock section) and `bumpHomeIncarnation` only mirrors it here, best effort, for a rollback to a build that reads this field. Each event republishes `server.nodes`/`server.shards` from one scan (`publishKnownNodes`); a listener hears its row and rows entering or leaving it (`notifyNodeListener`).
 
+A write whose `ca` is absent or null keeps the row's stored `ca` and `ca_info` (`keepStoredCA`, host-manager#419). Writers that never learned the peer's CA (Host Manager's `{ name, replicates, url }` insert, an operator's put) would otherwise erase it on every node the row replicates to, and a dial trusting the peer through it fails. The guard wraps the table class's `_writeUpdate`, which local writes and the replication apply loop both go through, so each node holding the row applies it to the copy it already has. Only a write carrying a `ca` replaces it; only a delete removes it.
+
 ---
 
 ## Subsystems
