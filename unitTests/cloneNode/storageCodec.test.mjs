@@ -8,6 +8,8 @@ import {
 	codecMismatchMessage,
 	configuredRocksCodec,
 	namesOnlyLmdb,
+	readRootCompressionRecord,
+	rootCompressionRecord,
 	setsSetting,
 	withClonedCompression,
 } from '#src/cloneNode/storageCodec';
@@ -113,6 +115,65 @@ describe('clone storage codec', () => {
 		});
 	});
 
+	describe('root compression record', () => {
+		it("keeps the root file's own values, typed, and reads them back", () => {
+			const rootFile = flattenConfig({
+				rootPath: '/r',
+				storage: { compression: { threshold: 1000 }, rocks: { compression: 'none' } },
+			});
+			const recorded = readRootCompressionRecord(rootCompressionRecord(rootFile));
+			assert.deepStrictEqual(recorded, { storage_compression_threshold: 1000, storage_rocks_compression: 'none' });
+			assert.deepStrictEqual(readRootCompressionRecord(rootCompressionRecord(flattenConfig({ rootPath: '/r' }))), {});
+		});
+
+		it('lets a retry keep the values the root file had before install over the leader', () => {
+			const leader = flattenConfig({ storage: { compression: true } });
+			const installed = flattenConfig({ storage: { compression: true } });
+			const recorded = readRootCompressionRecord(
+				rootCompressionRecord(flattenConfig({ storage: { compression: false } }))
+			);
+			const options = { ownElsewhere: false, usesRocks: true };
+			assert.deepStrictEqual(compressionOf(withClonedCompression(installed, leader, [{}, recorded, {}], options)), {
+				storage_compression: false,
+			});
+		});
+
+		it('refuses a record it cannot trust', () => {
+			for (const text of ['{"v":2,"settings":{}}', '{"v":1,"settings":[]}', '{"v":1,"settings":{"other":1}}']) {
+				assert.throws(() => readRootCompressionRecord(text), /not a version 1 record/);
+			}
+			assert.throws(() => readRootCompressionRecord('{'), SyntaxError);
+		});
+	});
+
+	describe('without the leader', () => {
+		it("stages only this node's own settings", () => {
+			const options = { ownElsewhere: false, usesRocks: true };
+			assert.deepStrictEqual(compressionOf(withClonedCompression({}, undefined, [{}, {}, {}], options)), {});
+			const own = withClonedCompression({}, undefined, [{}, { storage_compression: false }, {}], options);
+			assert.deepStrictEqual(codecEnvToStage(own, nothingRead), { STORAGE_COMPRESSION: 'false' });
+		});
+	});
+
+	describe('a blank storage.rocks.compression override', () => {
+		const options = { ownElsewhere: false, usesRocks: true, blankRocksOverride: true };
+		it("refuses when it would replace the leader's explicit codec", () => {
+			const leader = flattenConfig({ storage: { compression: true, rocks: { compression: 'none' } } });
+			assert.throws(
+				() => withClonedCompression({}, leader, [{}, {}, {}], options),
+				(error) =>
+					error instanceof CloneCodecRefusedError && /blank storage.rocks.compression.*"none"/.test(error.message)
+			);
+		});
+
+		it('is harmless when the leader names no codec', () => {
+			const leader = flattenConfig({ storage: { compression: false } });
+			assert.deepStrictEqual(compressionOf(withClonedCompression({}, leader, [{}, {}, {}], options)), {
+				storage_compression: false,
+			});
+		});
+	});
+
 	describe('namesOnlyLmdb', () => {
 		it('needs every engine that is set to name LMDB, and at least one set', () => {
 			assert.strictEqual(namesOnlyLmdb(undefined, ''), false);
@@ -129,7 +190,7 @@ describe('clone storage codec', () => {
 			});
 			assert.deepStrictEqual(codecEnvToStage(cloned({}), nothingRead), { STORAGE_COMPRESSION: 'false' });
 			assert.deepStrictEqual(codecEnvToStage(cloned({ compression: { threshold: 1000 } }), nothingRead), {
-				STORAGE_COMPRESSION: 'true',
+				STORAGE_COMPRESSION: '{"threshold":1000}',
 			});
 			assert.deepStrictEqual(codecEnvToStage(cloned({ compression: '' }), nothingRead), {
 				STORAGE_COMPRESSION: 'false',

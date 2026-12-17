@@ -33,6 +33,33 @@ function compressionLeaves(layer: Record<string, any>): Record<string, any> {
 	return leaves;
 }
 
+function compressionSettings(layer: Record<string, any>): Record<string, any> {
+	const settings = compressionLeaves(layer);
+	if (setsSetting(layer, ROCKS_COMPRESSION)) settings[ROCKS_COMPRESSION] = layer[ROCKS_COMPRESSION];
+	return settings;
+}
+
+/** Taken before install, which writes over the root's config file, so a retry still has this root's own values. */
+export function rootCompressionRecord(rootFile: Record<string, any>): string {
+	return JSON.stringify({ v: 1, settings: compressionSettings(rootFile) });
+}
+
+export function readRootCompressionRecord(text: string): Record<string, any> {
+	const record = JSON.parse(text);
+	const settings = record?.settings;
+	const valid =
+		record?.v === 1 &&
+		typeof settings === 'object' &&
+		settings !== null &&
+		!Array.isArray(settings) &&
+		Object.entries(settings).every(
+			([param, value]) =>
+				(isCompressionParam(param) || param === ROCKS_COMPRESSION) && (value === null || typeof value !== 'object')
+		);
+	if (!valid) throw new Error('it is not a version 1 record of compression settings');
+	return settings;
+}
+
 function explicitRocksCodec(value: unknown): string | undefined {
 	if (!isSet(value)) return undefined;
 	return String(value).trim().toLowerCase() || undefined;
@@ -52,15 +79,20 @@ function assertLeaderCodecOpens(value: unknown): void {
 
 /**
  * Replaces the compression settings of `configArgs`: this node's own when any of its layers sets either one, else the
- * leader's as a whole. A leader file without `storage.compression` runs it disabled, while the clone's install
- * template enables it, so that absence is written as `false`. `ownLayers` are flat configs, lowest precedence first;
- * `ownElsewhere` is a layer core applies to both the install and the written file itself.
+ * leader's as a whole, or none when the leader's are not known yet. A leader file without `storage.compression` runs it
+ * disabled, while the clone's install template enables it, so that absence is written as `false`. `ownLayers` are flat
+ * configs, lowest precedence first; `ownElsewhere` is a layer core applies to both the install and the written file
+ * itself, and `blankRocksOverride` is a blank `storage.rocks.compression` there, which core applies over any codec.
  */
 export function withClonedCompression(
 	configArgs: Record<string, any>,
-	leaderArgs: Record<string, any>,
+	leaderArgs: Record<string, any> | undefined,
 	ownLayers: Record<string, any>[],
-	{ ownElsewhere, usesRocks }: { ownElsewhere: boolean; usesRocks: boolean }
+	{
+		ownElsewhere,
+		usesRocks,
+		blankRocksOverride = false,
+	}: { ownElsewhere: boolean; usesRocks: boolean; blankRocksOverride?: boolean }
 ): Record<string, any> {
 	const result: Record<string, any> = {};
 	for (const [param, value] of Object.entries(configArgs)) {
@@ -76,7 +108,15 @@ export function withClonedCompression(
 		}
 		return result;
 	}
+	if (!leaderArgs) return result;
 	if (usesRocks) assertLeaderCodecOpens(leaderArgs[ROCKS_COMPRESSION]);
+	if (blankRocksOverride && setsSetting(leaderArgs, ROCKS_COMPRESSION)) {
+		throw new CloneCodecRefusedError(
+			`This node sets a blank storage.rocks.compression in its command line, environment or HARPER_*_CONFIG, which ` +
+				`would replace the leader's ${JSON.stringify(explicitRocksCodec(leaderArgs[ROCKS_COMPRESSION]))}; remove it, ` +
+				'or set the codec this node should use'
+		);
+	}
 	Object.assign(result, compressionLeaves(leaderArgs));
 	if (setsSetting(leaderArgs, ROCKS_COMPRESSION)) result[ROCKS_COMPRESSION] = leaderArgs[ROCKS_COMPRESSION];
 	if (!setsCompression(leaderArgs)) result[COMPRESSION] = false;
@@ -100,8 +140,12 @@ export function codecEnvToStage(
 ): Record<string, string> {
 	const staged: Record<string, string> = {};
 	if (!installerReads(COMPRESSION)) {
+		const objectForm = Object.entries(compressionLeaves(clonedArgs)).filter(([param]) => param !== COMPRESSION);
 		const enabled = compressionEnabled(clonedArgs);
-		if (enabled !== undefined) staged[COMPRESSION.toUpperCase()] = String(enabled);
+		if (objectForm.length) {
+			const options = objectForm.map(([param, value]) => [param.slice(COMPRESSION.length + 1), value]);
+			staged[COMPRESSION.toUpperCase()] = JSON.stringify(Object.fromEntries(options));
+		} else if (enabled !== undefined) staged[COMPRESSION.toUpperCase()] = String(enabled);
 	}
 	if (!installerReads(ROCKS_COMPRESSION)) {
 		const codec = explicitRocksCodec(clonedArgs[ROCKS_COMPRESSION]);

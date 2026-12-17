@@ -63,26 +63,29 @@ came from an older binary: setup replays, and a shard only in its config file is
 ## A clone opens RocksDB under the codec its configuration names
 
 **Invariant.** A clone writes under the RocksDB codec its written config names. Its compression settings are its own
-when one of its layers sets one (install template, CLI or environment, `HARPER_*_CONFIG`, and the root's config file
-only while the clone installs), else the leader's as a whole, a leader file without `storage.compression` written as
-`false` since that leader runs it disabled. Core fixes one codec for the process at the first open
-(`getRocksCompression`), so a credential or token clone that installs hands `install()` those settings, and a clone
-whose running codec still differs once the config is written stops before it creates a user database or calls
-`setNode()`. Writes an existing root could already make (its subscriptions, direct operations) keep the running codec
-until the restart. Once Harper is running the stop clears the sync marker and ends the attempt, so the restart runs
-setup again; before install, a leader codec this build lacks exits the process.
+when one of its layers sets one (install template, CLI or environment, `HARPER_*_CONFIG`, or the root's config file as
+it stood before the clone installed into it), else the leader's as a whole, a leader file without `storage.compression`
+written as `false` since that leader runs it disabled. Core fixes one codec for the process at the first open
+(`getRocksCompression`), so a clone that installs hands `install()` those settings (a certificate clone only its own,
+since it cannot ask the leader first), and a clone whose running codec still differs once the config is written stops
+before it creates a user database or calls `setNode()`. Writes an existing root could already make (its subscriptions,
+direct operations) keep the running codec until the restart. Once Harper is running the stop clears the sync marker and
+ends the attempt, so the restart runs setup again; before install, a leader codec this build lacks exits the process. A
+blank `storage.rocks.compression` in a layer core applies over the clone's (CLI, environment, `HARPER_*_CONFIG`) is
+refused when the leader names a codec, since core would run the blank instead.
 
 **Why.** Cloning writes the leader's config after install and `main()` have opened the system database. Otherwise the
 first process writes every user database and all replicated data under the default codec while the file names another,
 and the workers restarted under that file cannot reopen the families the main thread holds. Staging and the written file
 must resolve one codec, and `createConfigFile` starts from core's defaults rather than the install template, so a
-template's setting reaches the file only as one of the clone's own layers. An existing root's file was written by an
-earlier install, a retried clone's included, so it cannot tell a chosen compression from a staged or default one, nor
-can an `HDB_CONFIG` template that is that file; the clone takes the leader's and the stop catches a running codec that
-differs. A certificate clone cannot ask the leader first, since its TLS identity is in `hdb_certificate`, so it relies
-on the stop; its system database keeps the first codec unless the node sets `storage.compression` before its first
-start.
+template's setting reaches the file only as one of the clone's own layers. Install writes over the root's config file
+(and a template that is that file), so before installing the clone keeps that file's compression values with the root,
+durably, where a retry finds them whatever happened to the clone attempt; a root without that record was installed by
+something else, and its file cannot tell a chosen compression from a staged or default one, so the clone takes the
+leader's and the stop catches a running codec that differs. The config the clone writes says `cloned: false` until the
+clone completes, so a forced reclone that dies in setup runs it again.
 
-**Where.** `storageCodec.ts` (`withClonedCompression`, `CloneCodecRefusedError`); `cloneNode.ts` (`clonedConfigArgs`,
-which staging and `cloneConfig` share, `installerReadsSetting`, `assertRunningCodecMatchesConfig`). Tests:
+**Where.** `storageCodec.ts` (`withClonedCompression`, `rootCompressionRecord`, `CloneCodecRefusedError`);
+`cloneNode.ts` (`clonedConfigArgs`, which staging and `cloneConfig` share, `recordRootCompression`,
+`recordedRootCompression`, `installerReadsSetting`, `assertRunningCodecMatchesConfig`). Tests:
 `unitTests/cloneNode/storageCodec.test.mjs`, `integrationTests/cloneNode/cloneCompression.test.mjs`.
