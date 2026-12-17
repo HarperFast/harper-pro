@@ -50,6 +50,17 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 		assert.strictEqual(stored().ca, CA);
 	});
 
+	it('keeps the stored ca_info with the kept ca, whatever ca_info the write carries', async () => {
+		await getHDBNodeTable().put(PEER, { name: PEER, url: URL, ca_info: { subject: 'CN=another' } });
+		assert.strictEqual(stored().ca, CA);
+		assert.deepEqual({ ...stored().ca_info }, CA_INFO);
+	});
+
+	it("clears it with an explicit ca: ''", async () => {
+		await getHDBNodeTable().patch({ name: PEER, ca: '' });
+		assert.strictEqual(stored().ca, '');
+	});
+
 	it('keeps it through a replicated full put of { name, replicates, url }', async () => {
 		await applyFromOrigin({ name: PEER, replicates: true, url: URL });
 		assert.strictEqual(stored().ca, CA);
