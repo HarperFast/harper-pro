@@ -109,15 +109,9 @@ export function getHDBNodeTable(): HdbNodeTable {
 }
 
 const keepsStoredCA = new WeakSet<HdbNodeTable>();
-/**
- * A write to an `hdb_nodes` row that carries no `ca` keeps the one the row has (host-manager#419). Writers
- * that never knew the peer's CA (Host Manager's `{ name, replicates, url }` insert, an operator's put) would
- * otherwise drop it, here and, through replication, on every node holding the row. Local writes and the
- * replication apply loop both stage through `_writeUpdate`. A write that carries a `ca` replaces it.
- */
+// see replication/DESIGN.md, `hdb_nodes` system table
 function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
 	if (keepsStoredCA.has(Nodes)) return Nodes;
-	keepsStoredCA.add(Nodes);
 	const writeUpdate = Nodes.prototype._writeUpdate;
 	Nodes.prototype._writeUpdate = function (id: string, recordUpdate: any, fullUpdate: boolean, options?: any) {
 		return writeUpdate.call(
@@ -128,6 +122,7 @@ function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
 			options
 		);
 	};
+	keepsStoredCA.add(Nodes);
 	return Nodes;
 }
 
@@ -142,8 +137,8 @@ function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdat
 		return recordUpdate;
 	}
 	if (typeof storedRecord?.ca !== 'string') return recordUpdate;
-	const kept: { ca: string; ca_info?: any } = { ca: storedRecord.ca };
-	if (recordUpdate.ca_info == null && storedRecord.ca_info != null) kept.ca_info = storedRecord.ca_info;
+	// ca_info describes ca, so it is kept with it
+	const kept = { ca: storedRecord.ca, ca_info: storedRecord.ca_info };
 	// a patch may be the instance's own change set, whose identity the write tracks
 	return Object.isFrozen(recordUpdate) ? { ...recordUpdate, ...kept } : Object.assign(recordUpdate, kept);
 }
