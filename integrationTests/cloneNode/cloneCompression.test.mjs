@@ -92,10 +92,12 @@ suite(
 	{ timeout: 600_000 },
 	(ctx) => {
 		before(async () => {
-			await Promise.all([
+			const started = await Promise.allSettled([
 				startLeader(ctx, 'uncompressedLeader', { storage: { compression: false } }),
 				startLeader(ctx, 'defaultLeader'),
 			]);
+			const failed = started.find(({ status }) => status === 'rejected');
+			if (failed) throw failed.reason;
 		});
 
 		after(async () => {
