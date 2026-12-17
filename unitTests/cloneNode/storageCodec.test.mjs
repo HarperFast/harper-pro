@@ -7,6 +7,7 @@ import {
 	codecEnvToStage,
 	codecMismatchMessage,
 	configuredRocksCodec,
+	namesOnlyLmdb,
 	setsSetting,
 	withClonedCompression,
 } from '#src/cloneNode/storageCodec';
@@ -109,6 +110,15 @@ describe('clone storage codec', () => {
 			assert.strictEqual(setsSetting({ storage_rocks_compression: null }, 'storage_rocks_compression'), false);
 			assert.strictEqual(setsSetting({ storage_rocks_compression: '  ' }, 'storage_rocks_compression'), false);
 			assert.strictEqual(setsSetting({ storage_rocks_compression: 'none' }, 'storage_rocks_compression'), true);
+		});
+	});
+
+	describe('namesOnlyLmdb', () => {
+		it('needs every engine that is set to name LMDB, and at least one set', () => {
+			assert.strictEqual(namesOnlyLmdb(undefined, ''), false);
+			assert.strictEqual(namesOnlyLmdb(undefined, 'lmdb'), true);
+			assert.strictEqual(namesOnlyLmdb('lmdb', undefined, 'lmdb'), true);
+			assert.strictEqual(namesOnlyLmdb('lmdb', 'rocksdb'), false);
 		});
 	});
 

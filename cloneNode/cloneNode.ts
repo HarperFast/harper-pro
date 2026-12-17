@@ -9,7 +9,7 @@ import {
 	rmSync,
 	unlinkSync,
 } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -61,6 +61,7 @@ import {
 	codecEnvToStage,
 	codecMismatchMessage,
 	configuredRocksCodec,
+	namesOnlyLmdb,
 	setsSetting,
 	withClonedCompression,
 } from './storageCodec.ts';
@@ -1291,16 +1292,18 @@ function clonedConfigArgs(leaderConfigData: Record<string, any>, rocksOpened: bo
 	if (replicationPort) nodeArgs[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
 	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
 	const configData = composeClonedConfigArgs(leaderConfigData, hdbConfig, nodeArgs, cliArgs);
-	const runtimeEngine = process.env.HARPER_STORAGE_ENGINE || composedConfig.storage?.engine;
-	const installEngine =
-		runtimeEngine || cliArgs[CONFIG_PARAMS.STORAGE_ENGINE] || installTemplate[CONFIG_PARAMS.STORAGE_ENGINE];
-	const writtenEngine = runtimeEngine || configData[CONFIG_PARAMS.STORAGE_ENGINE];
+	const engineOverride = process.env.HARPER_STORAGE_ENGINE;
+	const composedEngine = composedConfig.storage?.engine;
+	const installsLmdb =
+		!installing ||
+		namesOnlyLmdb(composedEngine, cliArgs[CONFIG_PARAMS.STORAGE_ENGINE], installTemplate[CONFIG_PARAMS.STORAGE_ENGINE]);
+	const writesLmdb = namesOnlyLmdb(composedEngine, configData[CONFIG_PARAMS.STORAGE_ENGINE]);
 	// An existing root's file was written by an earlier install, which cannot tell a chosen compression from a default
 	const ownLayers = installing ? [installTemplate, hdbConfig, cliArgs] : [installTemplate, cliArgs];
 	return withClonedCompression(configData, flattenConfig(leaderConfigData), ownLayers, {
 		ownElsewhere:
 			composedSets(CONFIG_PARAMS.STORAGE_COMPRESSION) || composedSets(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION),
-		usesRocks: rocksOpened || installEngine !== 'lmdb' || writtenEngine !== 'lmdb',
+		usesRocks: rocksOpened || (engineOverride ? engineOverride !== 'lmdb' : !(installsLmdb && writesLmdb)),
 	});
 }
 
@@ -1308,6 +1311,12 @@ function clonedConfigArgs(leaderConfigData: Record<string, any>, rocksOpened: bo
 function readInstallTemplate(): Record<string, any> {
 	const templatePath = assignCMDENVVariables([INSTALL_PROMPTS.HDB_CONFIG])[INSTALL_PROMPTS.HDB_CONFIG];
 	if (!templatePath) return {};
+	// Install writes over a template named as the root's config file, so it is the root's file once installed
+	const resolvedTemplate = resolve(templatePath);
+	const namedAsRootFile =
+		dirname(resolvedTemplate) === resolve(rootPath) &&
+		[HARPER_CONFIG_FILE, HDB_CONFIG_FILE].includes(basename(resolvedTemplate));
+	if (namedAsRootFile && !installing) return {};
 	try {
 		return flattenConfig(yaml.parse(readFileSync(templatePath, 'utf8')) ?? {});
 	} catch (err) {

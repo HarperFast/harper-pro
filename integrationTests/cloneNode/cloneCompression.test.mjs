@@ -1,4 +1,3 @@
-// harper-pro#1547
 import { suite, test, before, after } from 'node:test';
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';

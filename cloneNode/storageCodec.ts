@@ -12,11 +12,16 @@ const isSet = (value: unknown) => value !== undefined && value !== null;
 const setsCompression = (layer: Record<string, any>) =>
 	Object.keys(layer).some((param) => isCompressionParam(param) && isSet(layer[param]));
 
-/** Whether a flat config layer sets `storage.compression` (in either form) or `storage.rocks.compression`. */
 export function setsSetting(layer: Record<string, any>, param: string): boolean {
 	return param === ROCKS_COMPRESSION
 		? explicitRocksCodec(layer[ROCKS_COMPRESSION]) !== undefined
 		: setsCompression(layer);
+}
+
+/** RocksDB is the default, so a phase only uses LMDB alone when every engine it could resolve names it. */
+export function namesOnlyLmdb(...engines: unknown[]): boolean {
+	const named = engines.filter(Boolean);
+	return named.length > 0 && named.every((engine) => engine === 'lmdb');
 }
 
 function compressionLeaves(layer: Record<string, any>): Record<string, any> {

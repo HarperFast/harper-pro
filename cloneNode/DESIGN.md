@@ -63,8 +63,8 @@ came from an older binary: setup replays, and a shard only in its config file is
 ## A clone opens RocksDB under the codec its configuration names
 
 **Invariant.** A clone writes under the RocksDB codec its written config names. Its compression settings are its own
-when one of its layers sets one (install template, CLI or environment, `HARPER_*_CONFIG`, or a config file present
-before the clone's install), else the leader's as a whole, a leader file without `storage.compression` written as
+when one of its layers sets one (install template, CLI or environment, `HARPER_*_CONFIG`, or the root's config file
+before the clone's install, a template named as that file included), else the leader's as a whole, a leader file without `storage.compression` written as
 `false` since that leader runs it disabled. Core fixes one codec for the process at the first open
 (`getRocksCompression`), so a credential or token clone that installs hands `install()` those settings, and a clone
 whose running codec still differs once the config is written stops before it creates a user database or calls
