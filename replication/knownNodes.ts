@@ -128,6 +128,8 @@ function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
 
 function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdate: boolean) {
 	if (recordUpdate == null || typeof recordUpdate !== 'object' || recordUpdate.ca != null) return recordUpdate;
+	// not a record: core rejects it, and a spread copy would hide that
+	if (Array.isArray(recordUpdate) || ArrayBuffer.isView(recordUpdate)) return recordUpdate;
 	if (!fullUpdate && !('ca' in recordUpdate) && !('ca_info' in recordUpdate)) return recordUpdate;
 	// no catch: a write that cannot tell whether it would erase a ca must not go ahead
 	const storedRecord = store.getSync(id);

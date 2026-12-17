@@ -104,6 +104,11 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 		assert.strictEqual(stored().ca, CA);
 	});
 
+	it('leaves a body that is not a record for core to refuse', async () => {
+		await assert.rejects(async () => getHDBNodeTable().put(PEER, Buffer.from('not a record')));
+		assert.strictEqual(stored().ca, CA);
+	});
+
 	it("clears it with an explicit ca: ''", async () => {
 		await getHDBNodeTable().patch({ name: PEER, ca: '' });
 		assert.strictEqual(stored().ca, '');
