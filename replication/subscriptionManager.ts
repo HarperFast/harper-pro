@@ -123,6 +123,9 @@ type ConnectedWorkerStatus = {
 	connectGeneration?: number;
 	// Per-entry id that fences a retired owner's late reports; see isRetiredSessionReport.
 	assignment?: number;
+	// Set on an entry that replaced a retired owner still alive to write the shared status buffer, until the
+	// entry's own assignment reports a connect: until then a CONNECTED there may be the retired owner's.
+	awaitingOwnReport?: boolean;
 	// Kept for the entry's life: the main thread cannot see catchup finish, so a replacement worker (a
 	// recreated entry) is sent it again rather than losing the range with the worker that died mid-catchup.
 	selfCatchupNode?: SelfCatchupNode;
@@ -313,6 +316,16 @@ export function isRetiredSessionReport(
 	report: { assignment?: number } | undefined
 ): boolean {
 	return entry?.assignment !== undefined && report?.assignment !== undefined && report.assignment !== entry.assignment;
+}
+
+// Whether an entry replacing `previous` must wait for its own connect before trusting a CONNECTED in the buffer:
+// an earlier retiree that has not yet drained its unsubscribe can still write it.
+export function awaitsOwnReport(previous: { awaitingOwnReport?: boolean }, retiredLiveOwner: boolean): boolean {
+	return retiredLiveOwner || previous.awaitingOwnReport === true;
+}
+
+export function noteOwnReport(entry: ConnectedWorkerStatus, report: { assignment?: number }): void {
+	if (report.assignment !== undefined && report.assignment === entry.assignment) entry.awaitingOwnReport = undefined;
 }
 
 /**
@@ -851,7 +864,7 @@ export function findWedgedNodeUrls(
 // which correction is needed — or undefined on agreement — so the reconcile loop owns the UP restore
 // (via connectedToNode) and the telemetry.
 export function reconcileEntryWithTruth(
-	entry: { connected?: boolean; disconnectedAt?: number },
+	entry: { connected?: boolean; disconnectedAt?: number; awaitingOwnReport?: boolean },
 	truth: ConnectionTruth | undefined,
 	now: number
 ): 'down' | 'up' | undefined {
@@ -861,7 +874,7 @@ export function reconcileEntryWithTruth(
 		if (entry.disconnectedAt == null) entry.disconnectedAt = now;
 		return 'down';
 	}
-	if (entry.connected === false && truth.connected) return 'up';
+	if (entry.connected === false && truth.connected && !entry.awaitingOwnReport) return 'up';
 	return undefined;
 }
 // the main-thread twin of replicateOverWS's recordFireForLog. Both reconcile nets
@@ -1681,11 +1694,14 @@ export async function startOnMainThread(options) {
 			// Keeps the outgoing buffer alive across the delete/recreate below; a fresh resolve still wins,
 			// since a peer renamed while its worker was down owns a different buffer.
 			let carriedSharedStatus: Float64Array | undefined;
+			let replacesLiveOwner = false;
 			if (existingEntry && replicationPool.length > 0 && !replicationPool.includes(existingEntry.worker as any)) {
 				clearTimeout(existingEntry.reDriveTimer);
 				dbReplicationWorkers.delete(databaseName);
 				carriedSharedStatus = existingEntry.sharedStatus;
-				if (retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name))
+				const retiredLiveOwner = retireStalledOwner(existingEntry, databaseName, getNodeURL(node), node.name);
+				replacesLiveOwner = awaitsOwnReport(existingEntry, retiredLiveOwner);
+				if (retiredLiveOwner)
 					logger.warn(
 						`Subscription for ${databaseName} on node ${node.name} is on a worker that stopped yielding; reassigning`
 					);
@@ -1734,6 +1750,7 @@ export async function startOnMainThread(options) {
 					// stamps disconnectedAt) would otherwise be invisible to findWedgedNodeUrls. See harper-pro#466.
 					createdAt: Date.now(),
 					assignment: ++nextAssignment,
+					awaitingOwnReport: replacesLiveOwner || undefined,
 					// Before the subscribe dispatched below. Resolves nothing for a database the main thread
 					// cannot see yet (clone/leader bootstrap), which leaves the worker sole holder until one
 					// of the re-takes above reaches it.
@@ -1923,6 +1940,7 @@ export async function startOnMainThread(options) {
 			logger.info('Ignoring a connect reported by a retired owner of', connection.database, connection.url);
 			return;
 		}
+		noteOwnReport(mainWorkerEntry, connection);
 		mainWorkerEntry.connected = true;
 		if (connectReportAdvancesGeneration(mainWorkerEntry, connection))
 			advanceConnectGeneration(mainWorkerEntry, Date.now(), RECEIVE_STALL_THRESHOLD_MS);
@@ -2323,8 +2341,8 @@ export async function startOnMainThread(options) {
 				if (suppressedSilentNoTarget > 0)
 					logger.warn(
 						`Suppressed ${suppressedSilentNoTarget} wedge re-drive(s) for ${url} to a non-yielding owner with no ` +
-							`responsive worker to relocate to (sole replication worker, or every worker silent) — recovery is ` +
-							`a worker recycle (#5189) or a restart`
+							`responsive worker to relocate to (sole replication worker, or every worker silent) — it recovers ` +
+							`once that worker yields again, or on a restart`
 					);
 			}
 			if (stalledDatabases) {
