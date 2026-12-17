@@ -20,6 +20,12 @@ export function setsSetting(layer: Record<string, any>, param: string): boolean 
 
 const setsAny = (layer: Record<string, any>) => setsCompression(layer) || setsSetting(layer, ROCKS_COMPRESSION);
 
+export function compressionArgs(layer: Record<string, any>): Record<string, any> {
+	return Object.fromEntries(
+		Object.entries(layer).filter(([param]) => isCompressionParam(param) || param === ROCKS_COMPRESSION)
+	);
+}
+
 export function namesOnlyLmdb(...engines: unknown[]): boolean {
 	const named = engines.filter(Boolean);
 	return named.length > 0 && named.every((engine) => engine === 'lmdb');

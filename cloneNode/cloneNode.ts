@@ -28,7 +28,11 @@ import {
 	createConfigFile,
 	updateConfigValue,
 } from '../core/config/configUtils.js';
-import { composeConfigFromEnv } from '../core/config/harperConfigEnvVars.ts';
+import {
+	composeConfigFromEnv,
+	composeReassertedEnvConfig,
+	filterArgsAgainstRuntimeConfig,
+} from '../core/config/harperConfigEnvVars.ts';
 import assignCMDENVVariables from '../core/utility/assignCmdEnvVariables.js';
 
 import {
@@ -68,6 +72,7 @@ import {
 	codecEnvToStage,
 	codecMismatchMessage,
 	configuredRocksCodec,
+	compressionArgs,
 	namesOnlyLmdb,
 	readRootCompressionRecord,
 	rootCompressionRecord,
@@ -186,6 +191,7 @@ const { values } = parseArgs({
 // Compose HARPER_DEFAULT_CONFIG / HARPER_SET_CONFIG so the config-shaped reads below can
 // fall back to the JSON config env vars when no CLI flag or dedicated env var is set.
 const composedConfig = composeConfigFromEnv();
+const reassertedConfig = composeReassertedEnvConfig({});
 const leaderURL: string = values['leader-url'] || process.env.HDB_LEADER_URL;
 const leaderUsername: string = values['leader-username'] || process.env.HDB_LEADER_USERNAME;
 const leaderPassword: string = values['leader-password'] || process.env.HDB_LEADER_PASSWORD;
@@ -221,6 +227,7 @@ const usingCertAuth: boolean = !(leaderUsername && leaderPassword) && !leaderTok
 let harperLogger: any;
 let leaderReplicationURL: string;
 let hdbConfig: Record<string, any> = {};
+let unreadableConfigPath: string | undefined;
 let installTemplate: Record<string, any> = {};
 let installing = false;
 let freshClone: boolean = false;
@@ -265,9 +272,10 @@ export async function cloneNode(): Promise<void> {
 	if (harperConfigPath) {
 		try {
 			const yamlContent: string = readFileSync(harperConfigPath, 'utf8');
-			const hdbConfigJson: Record<string, any> = yaml.parse(yamlContent);
+			const hdbConfigJson: Record<string, any> = yaml.parse(yamlContent) ?? {};
 			hdbConfig = flattenConfig(hdbConfigJson);
 		} catch (err) {
+			unreadableConfigPath = harperConfigPath;
 			log(`Error reading existing config file ${harperConfigPath} on clone: ${err}`, 'error');
 		}
 	}
@@ -306,8 +314,7 @@ export async function cloneNode(): Promise<void> {
 	installing = freshClone || !systemExists;
 	installTemplate = readInstallTemplate();
 	// Only a forced reclone gets here with `cloned: true`: that node's file is its own, not an installer's
-	const completedRoot = Boolean(hdbConfig?.cloned);
-	if (installing || completedRoot) recordRootCompression(completedRoot);
+	if (hdbConfig?.cloned) recordRootCompression(true);
 	// Certificate auth cannot reach the leader before Harper starts: that identity is in the system database
 	let codecEnv: Record<string, string> = {};
 	let leaderConfigSnapshot: Record<string, any> | undefined;
@@ -321,7 +328,11 @@ export async function cloneNode(): Promise<void> {
 		// Request to leader to verify connectivity and credentials before proceeding with clone
 		await leaderRequest({ operation: OPERATIONS_ENUM.GET_STATUS });
 	}
-	if (installing) await installHarper(codecEnv);
+	if (installing) {
+		// After the preflight, so a root that fails it keeps no record and an edit before the retry counts
+		recordRootCompression(false);
+		await installHarper(codecEnv);
+	}
 
 	// Custody clone gate (#166): latch BEFORE Harper starts (and on every clone-mode boot, resume
 	// included) so secretCustody never self-generates an env-secrets keypair that diverges from the
@@ -1302,6 +1313,10 @@ function cloneConfig(
 
 	// Write final configuration to file
 	createConfigFile(configData, true);
+	// Every start writes these back over the file (core's run()), so the codec check must see them too
+	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
+	const individual = filterArgsAgainstRuntimeConfig(compressionArgs(cliArgs));
+	if (Object.keys(individual).length) updateConfigValue(undefined, undefined, individual, false, true);
 	return configData;
 }
 
@@ -1321,11 +1336,12 @@ function clonedConfigArgs(
 	const writesLmdb = namesOnlyLmdb(configData[CONFIG_PARAMS.STORAGE_ENGINE]);
 	const rocks = CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION;
 	const overridesWithoutCodec = (value: unknown) => value !== undefined && !setsSetting({ [rocks]: value }, rocks);
-	// createConfigFile lets HARPER_DEFAULT_CONFIG keep the paths it sets, so the composition outranks the clone's args
-	const composedLayer = composedConfig.storage
-		? flattenConfig({ storage: structuredClone(composedConfig.storage) })
-		: {};
-	const ownLayers = [installTemplate, recordedRootCompression() ?? {}, cliArgs, composedLayer];
+	// As the written file resolves: createConfigFile keeps HARPER_DEFAULT_CONFIG's paths over the clone's args, each
+	// start writes individual settings over those, and HARPER_CONFIG and HARPER_SET_CONFIG apply over both
+	const storageOf = (config: Record<string, any>) =>
+		config.storage ? flattenConfig({ storage: structuredClone(config.storage) }) : {};
+	const root = recordedRootCompression() ?? (installing ? hdbConfig : {});
+	const ownLayers = [installTemplate, root, storageOf(composedConfig), cliArgs, storageOf(reassertedConfig)];
 	return withClonedCompression(configData, compressionLeader && flattenConfig(compressionLeader), ownLayers, {
 		usesRocks: rocksOpened || (engineOverride ? engineOverride !== 'lmdb' : !(installsLmdb && writesLmdb)),
 		blankRocksOverride: overridesWithoutCodec(cliArgs[rocks]) || overridesWithoutCodec(composedValue(rocks)),
@@ -1340,6 +1356,12 @@ function recordRootCompression(replace: boolean): void {
 	const path = rootCompressionRecordPath();
 	// A retry keeps the first record: the file now holds what that attempt's install or setup wrote
 	if (!replace && pathExists(path)) return;
+	if (unreadableConfigPath) {
+		throw new CloneCodecRefusedError(
+			`Could not read this root's config file at ${unreadableConfigPath}, so the clone cannot tell which ` +
+				'compression it sets; fix or remove it'
+		);
+	}
 	try {
 		mkdirSync(rootPath, { recursive: true });
 		atomicWriteFile(path, rootCompressionRecord(hdbConfig), { durable: true, ownerOnly: true });

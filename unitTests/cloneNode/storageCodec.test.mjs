@@ -7,6 +7,7 @@ import {
 	codecEnvToStage,
 	codecMismatchMessage,
 	configuredRocksCodec,
+	compressionArgs,
 	namesOnlyLmdb,
 	readRootCompressionRecord,
 	rootCompressionRecord,
@@ -95,7 +96,7 @@ describe('clone storage codec', () => {
 			});
 		});
 
-		it("ranks HARPER_*_CONFIG over this node's other layers, as the file core writes does, and checks its codec", () => {
+		it("ranks a top layer over this node's other layers, and checks its codec", () => {
 			const cli = { storage_compression: true };
 			const composed = flattenConfig({ storage: { compression: false } });
 			assert.deepStrictEqual(compressionOf(cloned({ compression: true }, { cli, composed })), {
@@ -209,6 +210,19 @@ describe('clone storage codec', () => {
 			assert.deepStrictEqual(compressionOf(withClonedCompression({}, leader, [{}, {}, {}], options)), {
 				storage_compression: false,
 			});
+		});
+	});
+
+	it('picks the compression settings out of a flat config', () => {
+		const args = {
+			storage_compression: '{"threshold":1}',
+			storage_rocks_compression: '',
+			storage_path: '/p',
+			threads: 2,
+		};
+		assert.deepStrictEqual(compressionArgs(args), {
+			storage_compression: '{"threshold":1}',
+			storage_rocks_compression: '',
 		});
 	});
 
