@@ -117,7 +117,7 @@ function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
 		return writeUpdate.call(
 			this,
 			id,
-			withStoredCA(Nodes.primaryStore, id, recordUpdate, fullUpdate),
+			withStoredCA(Nodes.primaryStore, id, recordUpdate, fullUpdate, options),
 			fullUpdate,
 			options
 		);
@@ -126,15 +126,22 @@ function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
 	return Nodes;
 }
 
-function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdate: boolean) {
+function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdate: boolean, options?: any) {
 	if (recordUpdate == null || typeof recordUpdate !== 'object' || recordUpdate.ca != null) return recordUpdate;
 	// not a record: core rejects it, and a spread copy would hide that
-	if (Array.isArray(recordUpdate) || ArrayBuffer.isView(recordUpdate) || recordUpdate instanceof ArrayBuffer)
+	if (
+		Array.isArray(recordUpdate) ||
+		ArrayBuffer.isView(recordUpdate) ||
+		recordUpdate instanceof ArrayBuffer ||
+		recordUpdate instanceof SharedArrayBuffer
+	)
 		return recordUpdate;
 	if (!fullUpdate && !('ca' in recordUpdate) && !('ca_info' in recordUpdate)) return recordUpdate;
 	const storedRecord = readStoredNode(store, id);
 	if (storedRecord === UNREADABLE) {
-		// refusing could block the copy that re-encodes the row (harper-pro#352), so it goes ahead as without this guard
+		// a local write can be retried; refusing a replicated one could block the copy that re-encodes the row (harper-pro#352)
+		if (!options?.isNotification)
+			throw new ServerError(`The hdb_nodes row of ${id} did not decode, so a write without a ca could erase its ca`);
 		logger.warn?.('hdb_nodes row', id, 'did not decode, so a write without a ca may erase its ca');
 		return recordUpdate;
 	}
@@ -146,8 +153,8 @@ function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdat
 }
 
 const UNREADABLE = Symbol('unreadable hdb_nodes row');
-// A point read can throw or decode to a non-record while the row is on disk (harper-pro#352); the scan read may still decode it.
-// null is a tombstone, and a removed peer must be addable again (probeNodeRow).
+// A point read can throw or decode to a non-record or null while the row is on disk (harper-pro#352); the scan read may still decode it.
+// null when neither finds the row: a tombstone, and a removed peer must be addable again (probeNodeRow).
 function readStoredNode(store: NodeStore, id: string): any {
 	let record: any = UNREADABLE;
 	try {
@@ -155,15 +162,15 @@ function readStoredNode(store: NodeStore, id: string): any {
 	} catch {
 		// the scan read below may still decode it
 	}
-	if (record == null || isValidNodeRecord(record)) return record;
+	if (isValidNodeRecord(record)) return record;
 	try {
 		for (const { key, value } of store.getRange({ start: id, limit: 1 })) {
 			if (key === id && isValidNodeRecord(value)) return value;
 		}
 	} catch {
-		// unreadable through either path
+		// a clean null point read stays a tombstone; anything else is unreadable through either path
 	}
-	return UNREADABLE;
+	return record == null ? record : UNREADABLE;
 }
 export { REPLICATION_SHARED_STATUS_SLOTS };
 export function getReplicationSharedStatus(
