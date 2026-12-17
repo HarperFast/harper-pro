@@ -64,7 +64,7 @@ server.nodes = [];
 export function getHDBNodeTable(): HdbNodeTable {
 	return (
 		hdbNodeTable ||
-		(hdbNodeTable = table({
+		((hdbNodeTable = table({
 			table: 'hdb_nodes',
 			database: 'system',
 			attributes: [
@@ -103,8 +103,49 @@ export function getHDBNodeTable(): HdbNodeTable {
 					attribute: '__updatedtime__',
 				},
 			],
-		}) as unknown as HdbNodeTable)
+		}) as unknown as HdbNodeTable) &&
+			keepStoredCA(hdbNodeTable))
 	);
+}
+
+const keepsStoredCA = new WeakSet<HdbNodeTable>();
+/**
+ * A write to an `hdb_nodes` row that carries no `ca` keeps the one the row has (host-manager#419). Writers
+ * that never knew the peer's CA (Host Manager's `{ name, replicates, url }` insert, an operator's put) would
+ * otherwise drop it, here and, through replication, on every node holding the row. Local writes and the
+ * replication apply loop both stage through `_writeUpdate`. A write that carries a `ca` replaces it.
+ */
+function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
+	if (keepsStoredCA.has(Nodes)) return Nodes;
+	keepsStoredCA.add(Nodes);
+	const writeUpdate = Nodes.prototype._writeUpdate;
+	Nodes.prototype._writeUpdate = function (id: string, recordUpdate: any, fullUpdate: boolean, options?: any) {
+		return writeUpdate.call(
+			this,
+			id,
+			withStoredCA(Nodes.primaryStore, id, recordUpdate, fullUpdate),
+			fullUpdate,
+			options
+		);
+	};
+	return Nodes;
+}
+
+function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdate: boolean) {
+	if (recordUpdate == null || typeof recordUpdate !== 'object' || recordUpdate.ca != null) return recordUpdate;
+	if (!fullUpdate && !('ca' in recordUpdate)) return recordUpdate;
+	let storedRecord: NodeRecord | undefined;
+	try {
+		storedRecord = store.getSync(id);
+	} catch (error) {
+		logger.warn?.(`Could not read the hdb_nodes row of ${id} to keep its ca`, error);
+		return recordUpdate;
+	}
+	if (typeof storedRecord?.ca !== 'string') return recordUpdate;
+	const kept: { ca: string; ca_info?: any } = { ca: storedRecord.ca };
+	if (recordUpdate.ca_info == null && storedRecord.ca_info != null) kept.ca_info = storedRecord.ca_info;
+	// a patch may be the instance's own change set, whose identity the write tracks
+	return Object.isFrozen(recordUpdate) ? { ...recordUpdate, ...kept } : Object.assign(recordUpdate, kept);
 }
 export { REPLICATION_SHARED_STATUS_SLOTS };
 export function getReplicationSharedStatus(

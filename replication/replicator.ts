@@ -119,6 +119,7 @@ export function buildReplicationMtlsConfig(replicationOptions: any) {
 export async function startOnMainThread(options) {
 	const configuration = ensureShardingConfiguration();
 	getResidencyMapTable();
+	getHDBNodeTable(); // before this thread writes a row: it installs the guard that keeps a row's ca
 	if (env.get(CONFIG_PARAMS.REPLICATION_SHARDS) !== undefined || residencyDeclarationDatabases().length)
 		await configuration;
 	await migrateSSHConfigOnce();
@@ -138,6 +139,7 @@ export async function startOnMainThread(options) {
 export async function start(options) {
 	const configuration = ensureShardingConfiguration();
 	getResidencyMapTable();
+	getHDBNodeTable(); // before this thread writes a row: it installs the guard that keeps a row's ca
 	if (env.get(CONFIG_PARAMS.REPLICATION_SHARDS) !== undefined || residencyDeclarationDatabases().length)
 		await configuration;
 	registerResidencyConversion();
