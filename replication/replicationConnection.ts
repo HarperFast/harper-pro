@@ -178,7 +178,7 @@ import {
 	registerHomesDigestAnnouncer,
 } from './recordLockTransport.ts';
 import { ANY_TABLE, markReclonedIfLockHistory, poison as poisonRecordLockPair } from './recordLockPoison.ts';
-import { recoveryRangeFor, settleOwnOriginReport } from './ownOriginRecovery.ts';
+import { noteRecoveryDecisionForTest, recoveryRangeFor, settleOwnOriginReport } from './ownOriginRecovery.ts';
 import { decodeLockControlPayload } from '../core/resources/recordLockCoordinator.ts';
 import { CLUSTER_RECORD_LOCKS_ENABLED } from './recordLockConfig.ts';
 import { requiresLegacyCopyVerification, verifyLegacyCopyBaseline } from './legacyCopy.ts';
@@ -14289,6 +14289,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			let recovery: ReturnType<typeof recoveryRangeFor>;
 			try {
 				recovery = recoveryRangeFor(dbisDB, remoteNodeName);
+				noteRecoveryDecisionForTest(databaseName, remoteNodeName, recovery !== undefined);
 			} catch (error) {
 				logger.warn?.(connectionId, 'could not read the own-origin recovery epoch for', databaseName, error);
 				askOwnOriginAgain();

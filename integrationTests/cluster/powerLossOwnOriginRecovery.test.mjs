@@ -113,6 +113,29 @@ async function readCounters(node, ids) {
 	return values;
 }
 
+async function recoveryDecisions(holdDir, database, peers) {
+	const directory = join(holdDir, 'asked', encodeURIComponent(database));
+	const decisions = {};
+	await waitForCondition(
+		async () => {
+			for (const name of existsSync(directory) ? await readdir(directory) : []) {
+				const [, encoded, asked] = name.match(/^(.+)\.(yes|no)$/) ?? [];
+				if (!encoded) continue;
+				const peer = decodeURIComponent(encoded);
+				if (decisions[peer] !== 'yes') decisions[peer] = asked;
+			}
+			return Object.keys(decisions).length >= peers;
+		},
+		{
+			timeoutMs: 60_000,
+			pollMs: 200,
+			description: () =>
+				`A to decide whether to ask ${peers} peers for its ${database} writes: ${JSON.stringify(decisions)}`,
+		}
+	);
+	return decisions;
+}
+
 suite('power loss on the origin: own replicated writes come back from peers', { timeout: 900_000 }, (ctx) => {
 	const contexts = [];
 	let snapshotDir;
@@ -204,9 +227,10 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 	}
 
 	/** Kill A's process with its page cache intact (the OS stays up) and start it again with reports held. */
-	async function crashAndRestartA(env) {
+	async function crashAndRestartA(t, env) {
 		const holdDir = await mkdtemp(join(tmpdir(), 'harper-power-loss-report-hold-'));
 		extraHoldDirs.push(holdDir);
+		t.after(() => writeFile(join(holdDir, 'release'), ''));
 		const pid = await readNodePid(nodeA);
 		process.kill(pid, 'SIGKILL');
 		await waitForProcessGone(pid);
@@ -283,7 +307,7 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 	test('a lock taken on A after the restart waits for its recovery and sees the lost write', async (t) => {
 		if (!nodeA) return t.skip('RocksDB only');
 		assert.ok(simulated, 'runs only after the power-loss simulation test passed');
-		await waitForCondition(() => existsSync(join(reportHoldDir, 'held')), {
+		await waitForCondition(() => existsSync(join(reportHoldDir, `held-${encodeURIComponent(DB)}`)), {
 			timeoutMs: 60_000,
 			description: `B to return A's writes (A's report parked in ${reportHoldDir})`,
 		});
@@ -353,7 +377,7 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 	test('a process restart on the same boot keeps the recovery done and admits own lineage at once', async (t) => {
 		if (!nodeA) return t.skip('RocksDB only');
 		assert.ok(recovered, 'runs only after A recovered');
-		const holdDir = await crashAndRestartA({ boot: SECOND_BOOT });
+		const holdDir = await crashAndRestartA(t, { boot: SECOND_BOOT });
 		// lockKey's last grant was A's n=4, minted on this boot: a new epoch would hold it behind the parked report
 		const increment = await call(nodeA, 'LockedIncrement/', { id: lockKey, timeout: 10_000 });
 		assert.equal(increment.status, 200, `the lock on A waited for a recovery: ${JSON.stringify(increment.body)}`);
@@ -362,22 +386,32 @@ suite('power loss on the origin: own replicated writes come back from peers', { 
 		await putCounter(nodeB, 'sentinel-after-crash', 1);
 		await waitForCounter([nodeA], 'sentinel-after-crash', 1);
 		await waitForCounter([nodeB], lockKey, 5);
-		assert.equal(existsSync(join(holdDir, 'held')), false, 'A asked a peer for its own writes after a process restart');
+		// only DB's recovery was awaited before the crash: a peer that never reported for system is rightly asked again
+		const decisions = await recoveryDecisions(holdDir, DB, 2);
+		assert.ok(
+			Object.values(decisions).every((asked) => asked === 'no'),
+			`A asked a peer for its own ${DB} writes after a process restart: ${JSON.stringify(decisions)}`
+		);
 	});
 
 	test('a recorded transaction-log sync failure makes the next start on the same boot recover', async (t) => {
 		if (!nodeA) return t.skip('RocksDB only');
 		assert.ok(recovered, 'runs only after A recovered');
 		const marker = join(nodeA.dataRootDir, SYNC_FAILURE_MARKER);
-		const holdDir = await crashAndRestartA({
+		const holdDir = await crashAndRestartA(t, {
 			boot: SECOND_BOOT,
 			beforeStart: () => writeFile(marker, 'injected-sync-failure'),
 		});
-		await waitForCondition(() => existsSync(join(holdDir, 'held')), {
+		await waitForCondition(() => existsSync(join(holdDir, `held-${encodeURIComponent(DB)}`)), {
 			timeoutMs: 60_000,
 			description: `B to return A's writes after the recorded sync failure (A's report parked in ${holdDir})`,
 		});
 		assert.equal(existsSync(marker), false, 'the marker is cleared once the recovery epoch is durable');
+		const decisions = await recoveryDecisions(holdDir, DB, 2);
+		assert.ok(
+			Object.values(decisions).every((asked) => asked === 'yes'),
+			`the new epoch did not ask every peer for A's ${DB} writes: ${JSON.stringify(decisions)}`
+		);
 		const refused = await call(nodeA, 'LockedIncrement/', { id: lockKey, timeout: 3_000 });
 		assert.equal(
 			refused.status,
