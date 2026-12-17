@@ -86,47 +86,53 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 		}
 	});
 
-	it('refuses a ca-less write when the stored row cannot be read', async () => {
-		const store = getHDBNodeTable().primaryStore;
-		const getSync = store.getSync;
-		store.getSync = function (id, ...rest) {
-			if (id === PEER) throw new Error('simulated read failure');
-			return getSync.call(this, id, ...rest);
-		};
-		try {
-			await assert.rejects(
-				async () => getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL }),
-				/simulated read failure/
-			);
-		} finally {
-			store.getSync = getSync;
-		}
-		assert.strictEqual(stored().ca, CA);
-	});
-
 	it('leaves a body that is not a record for core to refuse', async () => {
 		await assert.rejects(async () => getHDBNodeTable().put(PEER, Buffer.from('not a record')));
 		await assert.rejects(async () => getHDBNodeTable().put(PEER, new ArrayBuffer(8)));
 		assert.strictEqual(stored().ca, CA);
 	});
 
-	it('refuses a ca-less write when the stored row is present but decodes to no record', async () => {
+	// the harper-pro#352 misread: the point read throws or decodes to a non-record while the row is on disk
+	async function withMisreadRow(misread, { scanFails = false } = {}, write) {
 		const store = getHDBNodeTable().primaryStore;
-		const getSync = store.getSync;
-		for (const misread of [[], { url: URL }]) {
-			store.getSync = function (id, ...rest) {
-				return id === PEER ? misread : getSync.call(this, id, ...rest);
+		const { getSync, getRange } = store;
+		store.getSync = function (id, ...rest) {
+			if (id !== PEER) return getSync.call(this, id, ...rest);
+			if (misread instanceof Error) throw misread;
+			return misread;
+		};
+		if (scanFails)
+			store.getRange = function () {
+				throw new Error('simulated scan failure');
 			};
-			try {
-				await assert.rejects(
-					async () => getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL }),
-					/did not decode/
-				);
-			} finally {
-				store.getSync = getSync;
-			}
+		try {
+			await write();
+		} finally {
+			store.getSync = getSync;
+			store.getRange = getRange;
 		}
-		assert.strictEqual(stored().ca, CA);
+	}
+
+	it('keeps it through a point read that throws or misreads, using the scan read', async () => {
+		for (const misread of [new Error('simulated read failure'), [], { url: URL }]) {
+			await withMisreadRow(misread, {}, () => getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL }));
+			assert.strictEqual(stored().ca, CA);
+			assert.deepStrictEqual(stored().ca_info, CA_INFO);
+			await withMisreadRow(misread, {}, () => applyFromOrigin({ name: PEER, replicates: false, url: URL }));
+			assert.strictEqual(stored().ca, CA);
+			assert.strictEqual(stored().replicates, false);
+		}
+	});
+
+	it('lets a ca-less write through when neither read decodes the row, since it may be the copy that heals it', async () => {
+		for (const misread of [new Error('simulated read failure'), []]) {
+			await withMisreadRow(misread, { scanFails: true }, () =>
+				applyFromOrigin({ name: PEER, replicates: false, url: URL })
+			);
+			assert.strictEqual(stored().replicates, false);
+			assert.strictEqual(stored().ca, undefined);
+			await getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL, ca: CA, ca_info: CA_INFO });
+		}
 	});
 
 	it("clears it with an explicit ca: ''", async () => {
