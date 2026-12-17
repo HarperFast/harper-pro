@@ -1,7 +1,6 @@
 import { flattenConfig } from '../core/config/configUtils.ts';
 import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
 
-/** The flat config a clone writes, lowest precedence first: `nodeArgs`, the leader, this node's file, `cliArgs`. */
 export function composeClonedConfigArgs(
 	leaderConfig: Record<string, any>,
 	localConfig: Record<string, any>,

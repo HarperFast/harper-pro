@@ -467,6 +467,7 @@ export async function cloneNode(): Promise<void> {
 	// Set a config value to indicate that this node has been cloned, which can be used by other processes to check clone status and prevent duplicate cloning
 	updateConfigValue(CONFIG_PARAMS.CLONED, true);
 	clearSyncStartedMarker();
+	clearRootCompressionRecord();
 	const completedAt = Date.now();
 	process.env[CLONE_COMPLETED_AT_ENV] = String(completedAt);
 	const completedAttemptId = completeCloneAttempt(rootPath, completedAt);
@@ -492,7 +493,7 @@ async function establishReplicationSetup(
 	const traceFile = process.env.CLONE_SETUP_TRACE_FILE;
 	if (traceFile) appendFileSync(traceFile, `${Date.now()}\n`);
 
-	const leaderConfigData = leaderConfigSnapshot ?? (await requestLeaderConfiguration());
+	const leaderConfigData = await requestLeaderConfiguration();
 	const leaderStatus = await leaderClusterStatus();
 	const { databases: shardedDatabases, maps } = await readLeaderShardMaps(leaderStatus);
 	const { shard, description } = resolveShard(leaderConfigData, leaderStatus, maps, priorMarker);
@@ -505,7 +506,8 @@ async function establishReplicationSetup(
 	writeSyncStartedMarker({ startedAt: syncStartedAt, replicationEstablished: false });
 
 	const rocksOpened = await rocksDatabasesOpened();
-	const clonedConfig = cloneConfig(leaderConfigData, shard, rocksOpened);
+	// Compression from the snapshot install was staged from, so the file names the codec this process opened
+	const clonedConfig = cloneConfig(leaderConfigData, shard, rocksOpened, leaderConfigSnapshot ?? leaderConfigData);
 	if (rocksOpened) await assertRunningCodecMatchesConfig();
 	const { registerConfirmationDefaults } = await import('../replication/knownNodes.ts');
 	const { recordLocksConfiguredFrom } = await import('../replication/recordLockConfig.ts');
@@ -1289,10 +1291,11 @@ async function installLeaderShardMaps(maps: any[]): Promise<void> {
 function cloneConfig(
 	leaderConfigData: Record<string, any>,
 	shard: number | undefined,
-	rocksOpened: boolean
+	rocksOpened: boolean,
+	compressionLeader: Record<string, any>
 ): Record<string, any> {
 	log('Cloning config from leader');
-	const configData = clonedConfigArgs(leaderConfigData, rocksOpened);
+	const configData = clonedConfigArgs(leaderConfigData, rocksOpened, compressionLeader);
 	if (shard !== undefined) configData[CONFIG_PARAMS.REPLICATION_SHARD] = shard;
 	// A forced reclone carries the earlier `cloned: true`; a start after a crash here must run setup again
 	configData[CONFIG_PARAMS.CLONED] = false;
@@ -1304,30 +1307,25 @@ function cloneConfig(
 
 function clonedConfigArgs(
 	leaderConfigData: Record<string, any> | undefined,
-	rocksOpened: boolean
+	rocksOpened: boolean,
+	compressionLeader = leaderConfigData
 ): Record<string, any> {
 	const nodeArgs: Record<string, any> = { rootpath: rootPath, node_hostname: nodeHostname };
 	if (replicationPort) nodeArgs[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
 	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
 	const configData = composeClonedConfigArgs(leaderConfigData ?? {}, hdbConfig, nodeArgs, cliArgs);
-	const engineOverride = process.env.HARPER_STORAGE_ENGINE;
-	const composedEngine = composedConfig.storage?.engine;
+	const engineOverride = process.env.HARPER_STORAGE_ENGINE || composedConfig.storage?.engine;
 	const installsLmdb =
 		!installing ||
-		namesOnlyLmdb(
-			composedEngine,
-			cliArgs[CONFIG_PARAMS.STORAGE_ENGINE] || installTemplate[CONFIG_PARAMS.STORAGE_ENGINE]
-		);
-	const writesLmdb = namesOnlyLmdb(composedEngine, configData[CONFIG_PARAMS.STORAGE_ENGINE]);
-	const isBlank = (value: unknown) => typeof value === 'string' && value.trim() === '';
-	const ownLayers = [installTemplate, installing ? hdbConfig : recordedRootCompression(), cliArgs];
-	return withClonedCompression(configData, leaderConfigData && flattenConfig(leaderConfigData), ownLayers, {
-		ownElsewhere:
-			composedSets(CONFIG_PARAMS.STORAGE_COMPRESSION) || composedSets(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION),
+		namesOnlyLmdb(cliArgs[CONFIG_PARAMS.STORAGE_ENGINE] || installTemplate[CONFIG_PARAMS.STORAGE_ENGINE]);
+	const writesLmdb = namesOnlyLmdb(configData[CONFIG_PARAMS.STORAGE_ENGINE]);
+	const rocks = CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION;
+	const overridesWithoutCodec = (value: unknown) => value !== undefined && !setsSetting({ [rocks]: value }, rocks);
+	const ownLayers = [installTemplate, recordedRootCompression() ?? (installing ? hdbConfig : {}), cliArgs];
+	return withClonedCompression(configData, compressionLeader && flattenConfig(compressionLeader), ownLayers, {
+		ownElsewhere: composedSets(CONFIG_PARAMS.STORAGE_COMPRESSION) || composedSets(rocks),
 		usesRocks: rocksOpened || (engineOverride ? engineOverride !== 'lmdb' : !(installsLmdb && writesLmdb)),
-		blankRocksOverride:
-			isBlank(cliArgs[CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION]) ||
-			isBlank(composedValue(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION)),
+		blankRocksOverride: overridesWithoutCodec(cliArgs[rocks]) || overridesWithoutCodec(composedValue(rocks)),
 	});
 }
 
@@ -1337,6 +1335,8 @@ function rootCompressionRecordPath(): string {
 
 function recordRootCompression(): void {
 	const path = rootCompressionRecordPath();
+	// A retry keeps the first install's record: the file now holds what that install wrote
+	if (pathExists(path)) return;
 	try {
 		mkdirSync(rootPath, { recursive: true });
 		atomicWriteFile(path, rootCompressionRecord(hdbConfig), { durable: true, ownerOnly: true });
@@ -1347,14 +1347,23 @@ function recordRootCompression(): void {
 	}
 }
 
+/** Only an unfinished clone needs the pre-install values; a later forced reclone reads the root's file as it is then. */
+function clearRootCompressionRecord(): void {
+	try {
+		rmSync(rootCompressionRecordPath(), { force: true });
+	} catch (error) {
+		log(`Could not remove this root's compression record at ${rootCompressionRecordPath()}: ${error}`, 'error');
+	}
+}
+
 /** A root with no record was installed by something else, whose file cannot tell a chosen compression from a default. */
-function recordedRootCompression(): Record<string, any> {
+function recordedRootCompression(): Record<string, any> | undefined {
 	const path = rootCompressionRecordPath();
 	let text: string;
 	try {
 		text = readFileSync(path, 'utf8');
 	} catch (error) {
-		if (error.code === 'ENOENT') return {};
+		if (error.code === 'ENOENT') return undefined;
 		throw new CloneCodecRefusedError(`Could not read this root's compression record at ${path} (${error.code})`);
 	}
 	try {
@@ -1419,7 +1428,6 @@ async function rocksDatabasesOpened(): Promise<boolean> {
 	return opened.some((name) => databaseStorageEngines(name).has('rocksdb'));
 }
 
-/** RocksDB keeps its first open's codec for the process, which user databases and replicated data would inherit. */
 async function assertRunningCodecMatchesConfig(): Promise<void> {
 	const { getRocksCompression, toRocksCompression } = await import('../core/resources/databases.js');
 	const running = getRocksCompression();

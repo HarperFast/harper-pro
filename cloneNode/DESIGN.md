@@ -70,22 +70,24 @@ written as `false` since that leader runs it disabled. Core fixes one codec for 
 since it cannot ask the leader first), and a clone whose running codec still differs once the config is written stops
 before it creates a user database or calls `setNode()`. Writes an existing root could already make (its subscriptions,
 direct operations) keep the running codec until the restart. Once Harper is running the stop clears the sync marker and
-ends the attempt, so the restart runs setup again; before install, a leader codec this build lacks exits the process. A
-blank `storage.rocks.compression` in a layer core applies over the clone's (CLI, environment, `HARPER_*_CONFIG`) is
-refused when the leader names a codec, since core would run the blank instead.
+ends the attempt, so the restart runs setup again; before install, a codec this build lacks, the leader's or the node's
+own, exits the process. A blank or null `storage.rocks.compression` in a layer core applies over the clone's (CLI,
+environment, `HARPER_*_CONFIG`) is refused when the clone would write a codec, since core would run the blank instead.
 
 **Why.** Cloning writes the leader's config after install and `main()` have opened the system database. Otherwise the
 first process writes every user database and all replicated data under the default codec while the file names another,
 and the workers restarted under that file cannot reopen the families the main thread holds. Staging and the written file
 must resolve one codec, and `createConfigFile` starts from core's defaults rather than the install template, so a
 template's setting reaches the file only as one of the clone's own layers. Install writes over the root's config file
-(and a template that is that file), so before installing the clone keeps that file's compression values with the root,
-durably, where a retry finds them whatever happened to the clone attempt; a root without that record was installed by
-something else, and its file cannot tell a chosen compression from a staged or default one, so the clone takes the
-leader's and the stop catches a running codec that differs. The config the clone writes says `cloned: false` until the
-clone completes, so a forced reclone that dies in setup runs it again.
+(and a template that is that file), so before its first install the clone keeps that file's compression values with the
+root, durably and once, where a retry finds them whatever happened to the clone attempt, until the clone completes; a
+root without that record was installed by something else, and its file cannot tell a chosen compression from a staged
+or default one, so the clone takes the leader's and the stop catches a running codec that differs. Setup re-reads the
+leader's config but writes compression from the copy install was staged from, so the file names the codec the process
+opened. The config the clone writes says `cloned: false` until the clone completes, so a forced reclone that dies in
+setup runs it again.
 
 **Where.** `storageCodec.ts` (`withClonedCompression`, `rootCompressionRecord`, `CloneCodecRefusedError`);
 `cloneNode.ts` (`clonedConfigArgs`, which staging and `cloneConfig` share, `recordRootCompression`,
-`recordedRootCompression`, `installerReadsSetting`, `assertRunningCodecMatchesConfig`). Tests:
+`recordedRootCompression`, `clearRootCompressionRecord`, `installerReadsSetting`, `assertRunningCodecMatchesConfig`). Tests:
 `unitTests/cloneNode/storageCodec.test.mjs`, `integrationTests/cloneNode/cloneCompression.test.mjs`.

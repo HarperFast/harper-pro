@@ -84,6 +84,24 @@ describe('clone storage codec', () => {
 			});
 		});
 
+		it('reads an object-form setting with no options as enabled, and takes one parsed from the CLI', () => {
+			for (const compression of [{}, { threshold: null }]) {
+				const local = flattenConfig({ storage: { compression } });
+				assert.deepStrictEqual(compressionOf(cloned({ compression: false }, { local })), { storage_compression: true });
+			}
+			const cli = { storage_compression: { threshold: 2000 } };
+			assert.deepStrictEqual(compressionOf(cloned({ compression: false }, { cli })), {
+				storage_compression_threshold: 2000,
+			});
+		});
+
+		it('refuses a codec this node names itself when this build cannot open it', () => {
+			assert.throws(
+				() => cloned({ compression: false }, { cli: { storage_rocks_compression: 'no-such-codec' } }),
+				(error) => error instanceof CloneCodecRefusedError && /"no-such-codec" this node names/.test(error.message)
+			);
+		});
+
 		it('refuses a leader codec this build cannot open, unless the clone does not use RocksDB', () => {
 			for (const compression of ['no-such-codec', ['none'], 7]) {
 				assert.throws(
@@ -163,6 +181,14 @@ describe('clone storage codec', () => {
 				() => withClonedCompression({}, leader, [{}, {}, {}], options),
 				(error) =>
 					error instanceof CloneCodecRefusedError && /blank storage.rocks.compression.*"none"/.test(error.message)
+			);
+		});
+
+		it("refuses when it would replace this node's own lower-layer codec", () => {
+			const template = flattenConfig({ storage: { rocks: { compression: 'none' } } });
+			assert.throws(
+				() => withClonedCompression({}, undefined, [template, {}, {}], options),
+				(error) => error instanceof CloneCodecRefusedError && /"none" this node names/.test(error.message)
 			);
 		});
 

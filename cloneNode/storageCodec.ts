@@ -18,7 +18,8 @@ export function setsSetting(layer: Record<string, any>, param: string): boolean 
 		: setsCompression(layer);
 }
 
-/** RocksDB is the default, so a phase only uses LMDB alone when every engine it could resolve names it. */
+const setsAny = (layer: Record<string, any>) => setsCompression(layer) || setsSetting(layer, ROCKS_COMPRESSION);
+
 export function namesOnlyLmdb(...engines: unknown[]): boolean {
 	const named = engines.filter(Boolean);
 	return named.length > 0 && named.every((engine) => engine === 'lmdb');
@@ -29,6 +30,16 @@ function compressionLeaves(layer: Record<string, any>): Record<string, any> {
 	for (const [param, value] of Object.entries(layer)) {
 		const isNonArrayObject = typeof value === 'object' && !Array.isArray(value);
 		if (isCompressionParam(param) && isSet(value) && !isNonArrayObject) leaves[param] = value;
+	}
+	const objectForm = layer[COMPRESSION];
+	if (typeof objectForm === 'object' && objectForm !== null && !Array.isArray(objectForm)) {
+		// A CLI or environment value arrives as a parsed object, not as the leaves flattenConfig makes
+		for (const [option, value] of Object.entries(objectForm)) {
+			const param = `${COMPRESSION}_${option.toLowerCase()}`;
+			if (isSet(value) && typeof value !== 'object' && !Object.hasOwn(leaves, param)) leaves[param] = value;
+		}
+		// Core reads an object-form setting as enabled, whatever its options
+		if (Object.keys(leaves).length === 0) leaves[COMPRESSION] = true;
 	}
 	return leaves;
 }
@@ -66,23 +77,21 @@ function explicitRocksCodec(value: unknown): string | undefined {
 }
 
 /** A config naming a codec this build lacks cannot open its system database, so it must never be written. */
-function assertLeaderCodecOpens(value: unknown): void {
+function assertCodecOpens(value: unknown, source: string): void {
 	if (!isSet(value)) return;
 	const codec = typeof value === 'string' ? explicitRocksCodec(value) : value;
 	if (codec === undefined || supportedCompression.includes(codec as string)) return;
 	throw new CloneCodecRefusedError(
-		`The leader's storage.rocks.compression ${typeof codec === 'string' ? JSON.stringify(codec) : `(a ${typeof codec})`} ` +
+		`The storage.rocks.compression ${typeof codec === 'string' ? JSON.stringify(codec) : `(a ${typeof codec})`} ` +
+			`${source} names ` +
 			`is not available in this build of @harperfast/rocksdb-js (supported: ${supportedCompression.join(', ')}); ` +
 			'set storage.rocks.compression on this node, in its environment, command line or install template'
 	);
 }
 
 /**
- * Replaces the compression settings of `configArgs`: this node's own when any of its layers sets either one, else the
- * leader's as a whole, or none when the leader's are not known yet. A leader file without `storage.compression` runs it
- * disabled, while the clone's install template enables it, so that absence is written as `false`. `ownLayers` are flat
- * configs, lowest precedence first; `ownElsewhere` is a layer core applies to both the install and the written file
- * itself, and `blankRocksOverride` is a blank `storage.rocks.compression` there, which core applies over any codec.
+ * `ownLayers` are flat configs, lowest precedence first; `ownElsewhere` and `blankRocksOverride` describe layers core
+ * applies over whatever the clone stages or writes. Without `leaderArgs`, only this node's own settings are known.
  */
 export function withClonedCompression(
 	configArgs: Record<string, any>,
@@ -98,7 +107,7 @@ export function withClonedCompression(
 	for (const [param, value] of Object.entries(configArgs)) {
 		if (!isCompressionParam(param) && param !== ROCKS_COMPRESSION) result[param] = value;
 	}
-	if (ownElsewhere || ownLayers.some((layer) => setsCompression(layer) || setsSetting(layer, ROCKS_COMPRESSION))) {
+	if (ownElsewhere || ownLayers.some(setsAny)) {
 		for (const layer of ownLayers) {
 			if (setsCompression(layer)) {
 				for (const param of Object.keys(result)) if (isCompressionParam(param)) delete result[param];
@@ -106,20 +115,20 @@ export function withClonedCompression(
 			}
 			if (setsSetting(layer, ROCKS_COMPRESSION)) result[ROCKS_COMPRESSION] = layer[ROCKS_COMPRESSION];
 		}
-		return result;
-	}
-	if (!leaderArgs) return result;
-	if (usesRocks) assertLeaderCodecOpens(leaderArgs[ROCKS_COMPRESSION]);
-	if (blankRocksOverride && setsSetting(leaderArgs, ROCKS_COMPRESSION)) {
+	} else if (leaderArgs) {
+		Object.assign(result, compressionLeaves(leaderArgs));
+		if (setsSetting(leaderArgs, ROCKS_COMPRESSION)) result[ROCKS_COMPRESSION] = leaderArgs[ROCKS_COMPRESSION];
+		if (!setsCompression(leaderArgs)) result[COMPRESSION] = false;
+	} else return result;
+	const source = ownElsewhere || !leaderArgs || ownLayers.some(setsAny) ? 'this node' : 'the leader';
+	if (usesRocks) assertCodecOpens(result[ROCKS_COMPRESSION], source);
+	if (blankRocksOverride && setsSetting(result, ROCKS_COMPRESSION)) {
 		throw new CloneCodecRefusedError(
 			`This node sets a blank storage.rocks.compression in its command line, environment or HARPER_*_CONFIG, which ` +
-				`would replace the leader's ${JSON.stringify(explicitRocksCodec(leaderArgs[ROCKS_COMPRESSION]))}; remove it, ` +
-				'or set the codec this node should use'
+				`would replace the ${JSON.stringify(explicitRocksCodec(result[ROCKS_COMPRESSION]))} ${source} names; ` +
+				'remove it, or set the codec this node should use'
 		);
 	}
-	Object.assign(result, compressionLeaves(leaderArgs));
-	if (setsSetting(leaderArgs, ROCKS_COMPRESSION)) result[ROCKS_COMPRESSION] = leaderArgs[ROCKS_COMPRESSION];
-	if (!setsCompression(leaderArgs)) result[COMPRESSION] = false;
 	return result;
 }
 
