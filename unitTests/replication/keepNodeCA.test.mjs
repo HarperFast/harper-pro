@@ -56,6 +56,54 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 		assert.deepEqual({ ...stored().ca_info }, CA_INFO);
 	});
 
+	it('keeps the pair through a patch that sets only ca_info', async () => {
+		await getHDBNodeTable().patch({ name: PEER, ca_info: null });
+		assert.strictEqual(stored().ca, CA);
+		assert.deepEqual({ ...stored().ca_info }, CA_INFO);
+		await getHDBNodeTable().patch({ name: PEER, ca_info: { subject: 'CN=another' } });
+		assert.deepEqual({ ...stored().ca_info }, CA_INFO);
+	});
+
+	it('keeps a ca stored as bytes', async () => {
+		const bytes = Buffer.from(CA);
+		await getHDBNodeTable().put(PEER, { name: PEER, url: URL, ca: bytes });
+		await getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL });
+		assert.strictEqual(Buffer.from(stored().ca).toString(), CA);
+	});
+
+	it("does not carry one row's ca to another through a reused put body", async () => {
+		const other = `${PEER}-other`;
+		await getHDBNodeTable().put(other, { name: other, url: URL, ca: ROTATED_CA });
+		try {
+			const body = { replicates: true, url: URL };
+			await getHDBNodeTable().put(PEER, body);
+			await getHDBNodeTable().put(other, body);
+			assert.strictEqual(body.ca, undefined, 'the caller body is left as it was');
+			assert.strictEqual(stored().ca, CA);
+			assert.strictEqual(getHDBNodeTable().primaryStore.getSync(other).ca, ROTATED_CA);
+		} finally {
+			await getHDBNodeTable().delete(other);
+		}
+	});
+
+	it('refuses a ca-less write when the stored row cannot be read', async () => {
+		const store = getHDBNodeTable().primaryStore;
+		const getSync = store.getSync;
+		store.getSync = function (id, ...rest) {
+			if (id === PEER) throw new Error('simulated read failure');
+			return getSync.call(this, id, ...rest);
+		};
+		try {
+			await assert.rejects(
+				async () => getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL }),
+				/simulated read failure/
+			);
+		} finally {
+			store.getSync = getSync;
+		}
+		assert.strictEqual(stored().ca, CA);
+	});
+
 	it("clears it with an explicit ca: ''", async () => {
 		await getHDBNodeTable().patch({ name: PEER, ca: '' });
 		assert.strictEqual(stored().ca, '');
