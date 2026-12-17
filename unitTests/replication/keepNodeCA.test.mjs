@@ -114,7 +114,7 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 	}
 
 	it('keeps it through a point read that throws or misreads, using the scan read', async () => {
-		for (const misread of [new Error('simulated read failure'), [], { url: URL }]) {
+		for (const misread of [new Error('simulated read failure'), [], { url: URL }, null]) {
 			await withMisreadRow(misread, {}, () => getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL }));
 			assert.strictEqual(stored().ca, CA);
 			assert.deepStrictEqual(stored().ca_info, CA_INFO);
@@ -124,8 +124,16 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 		}
 	});
 
-	it('lets a ca-less write through when neither read decodes the row, since it may be the copy that heals it', async () => {
+	it('refuses a local ca-less write when neither read decodes the row, and lets a replicated one through to heal it', async () => {
 		for (const misread of [new Error('simulated read failure'), []]) {
+			await withMisreadRow(misread, { scanFails: true }, () =>
+				assert.rejects(
+					async () => getHDBNodeTable().put(PEER, { name: PEER, replicates: false, url: URL }),
+					/did not decode/
+				)
+			);
+			assert.strictEqual(stored().replicates, true);
+			assert.strictEqual(stored().ca, CA);
 			await withMisreadRow(misread, { scanFails: true }, () =>
 				applyFromOrigin({ name: PEER, replicates: false, url: URL })
 			);
@@ -133,6 +141,14 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 			assert.strictEqual(stored().ca, undefined);
 			await getHDBNodeTable().put(PEER, { name: PEER, replicates: true, url: URL, ca: CA, ca_info: CA_INFO });
 		}
+	});
+
+	it('treats a clean null read as a tombstone when the scan fails', async () => {
+		await withMisreadRow(null, { scanFails: true }, () =>
+			getHDBNodeTable().put(PEER, { name: PEER, replicates: false, url: URL })
+		);
+		assert.strictEqual(stored().replicates, false);
+		assert.strictEqual(stored().ca, undefined);
 	});
 
 	it("clears it with an explicit ca: ''", async () => {
