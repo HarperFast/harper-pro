@@ -128,7 +128,7 @@ function keepStoredCA(Nodes: HdbNodeTable): HdbNodeTable {
 
 function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdate: boolean, options?: any) {
 	if (recordUpdate == null || typeof recordUpdate !== 'object' || recordUpdate.ca != null) return recordUpdate;
-	// not a record: core rejects it, and a spread copy would hide that
+	// not a record: left for core, since a spread copy would turn it into one
 	if (
 		Array.isArray(recordUpdate) ||
 		ArrayBuffer.isView(recordUpdate) ||
@@ -154,23 +154,23 @@ function withStoredCA(store: NodeStore, id: string, recordUpdate: any, fullUpdat
 
 const UNREADABLE = Symbol('unreadable hdb_nodes row');
 // A point read can throw or decode to a non-record or null while the row is on disk (harper-pro#352); the scan read may still decode it.
-// null when neither finds the row: a tombstone, and a removed peer must be addable again (probeNodeRow).
+// A clean null point read whose key the scan lists with no value, or not at all, is a tombstone, and a removed peer must be addable again (probeNodeRow).
 function readStoredNode(store: NodeStore, id: string): any {
 	let record: any = UNREADABLE;
 	try {
 		record = store.getSync(id);
 	} catch {
-		// the scan read below may still decode it
+		// left as UNREADABLE for the scan read to settle
 	}
 	if (isValidNodeRecord(record)) return record;
+	let scanned: any;
 	try {
-		for (const { key, value } of store.getRange({ start: id, limit: 1 })) {
-			if (key === id && isValidNodeRecord(value)) return value;
-		}
+		for (const { key, value } of store.getRange({ start: id, limit: 1 })) if (key === id) scanned = value;
 	} catch {
-		// a clean null point read stays a tombstone; anything else is unreadable through either path
+		return UNREADABLE;
 	}
-	return record == null ? record : UNREADABLE;
+	if (isValidNodeRecord(scanned)) return scanned;
+	return record == null && scanned == null ? record : UNREADABLE;
 }
 export { REPLICATION_SHARED_STATUS_SLOTS };
 export function getReplicationSharedStatus(

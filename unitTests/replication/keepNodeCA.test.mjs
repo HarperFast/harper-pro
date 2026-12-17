@@ -124,7 +124,7 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 		}
 	});
 
-	it('refuses a local ca-less write when neither read decodes the row, and lets a replicated one through to heal it', async () => {
+	it('refuses a local ca-less write when neither read decodes the row, and lets a replicated one through, losing the ca', async () => {
 		for (const misread of [new Error('simulated read failure'), []]) {
 			await withMisreadRow(misread, { scanFails: true }, () =>
 				assert.rejects(
@@ -143,12 +143,32 @@ describe('an hdb_nodes write without a ca keeps the ca the row already has (host
 		}
 	});
 
-	it('treats a clean null read as a tombstone when the scan fails', async () => {
+	it('refuses a local ca-less write after a null point read when the scan fails or lists an undecodable value', async () => {
 		await withMisreadRow(null, { scanFails: true }, () =>
-			getHDBNodeTable().put(PEER, { name: PEER, replicates: false, url: URL })
+			assert.rejects(
+				async () => getHDBNodeTable().put(PEER, { name: PEER, replicates: false, url: URL }),
+				/did not decode/
+			)
 		);
-		assert.strictEqual(stored().replicates, false);
-		assert.strictEqual(stored().ca, undefined);
+		const store = getHDBNodeTable().primaryStore;
+		const { getSync, getRange } = store;
+		store.getSync = function (id, ...rest) {
+			return id === PEER ? null : getSync.call(this, id, ...rest);
+		};
+		store.getRange = function* () {
+			yield { key: PEER, value: [] };
+		};
+		try {
+			await assert.rejects(
+				async () => getHDBNodeTable().put(PEER, { name: PEER, replicates: false, url: URL }),
+				/did not decode/
+			);
+		} finally {
+			store.getSync = getSync;
+			store.getRange = getRange;
+		}
+		assert.strictEqual(stored().replicates, true);
+		assert.strictEqual(stored().ca, CA);
 	});
 
 	it("clears it with an explicit ca: ''", async () => {
