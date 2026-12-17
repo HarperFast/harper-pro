@@ -3,13 +3,14 @@ import {
 	accessSync,
 	appendFileSync,
 	readFileSync,
+	realpathSync,
 	writeFileSync,
 	mkdirSync,
 	renameSync,
 	rmSync,
 	unlinkSync,
 } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1296,7 +1297,10 @@ function clonedConfigArgs(leaderConfigData: Record<string, any>, rocksOpened: bo
 	const composedEngine = composedConfig.storage?.engine;
 	const installsLmdb =
 		!installing ||
-		namesOnlyLmdb(composedEngine, cliArgs[CONFIG_PARAMS.STORAGE_ENGINE], installTemplate[CONFIG_PARAMS.STORAGE_ENGINE]);
+		namesOnlyLmdb(
+			composedEngine,
+			cliArgs[CONFIG_PARAMS.STORAGE_ENGINE] || installTemplate[CONFIG_PARAMS.STORAGE_ENGINE]
+		);
 	const writesLmdb = namesOnlyLmdb(composedEngine, configData[CONFIG_PARAMS.STORAGE_ENGINE]);
 	// An existing root's file was written by an earlier install, which cannot tell a chosen compression from a default
 	const ownLayers = installing ? [installTemplate, hdbConfig, cliArgs] : [installTemplate, cliArgs];
@@ -1311,18 +1315,29 @@ function clonedConfigArgs(leaderConfigData: Record<string, any>, rocksOpened: bo
 function readInstallTemplate(): Record<string, any> {
 	const templatePath = assignCMDENVVariables([INSTALL_PROMPTS.HDB_CONFIG])[INSTALL_PROMPTS.HDB_CONFIG];
 	if (!templatePath) return {};
-	// Install writes over a template named as the root's config file, so it is the root's file once installed
-	const resolvedTemplate = resolve(templatePath);
-	const namedAsRootFile =
-		dirname(resolvedTemplate) === resolve(rootPath) &&
-		[HARPER_CONFIG_FILE, HDB_CONFIG_FILE].includes(basename(resolvedTemplate));
-	if (namedAsRootFile && !installing) return {};
+	// Install writes over a template that is the root's config file, so once installed it no longer holds this node's own
+	if (!installing && isRootConfigFile(templatePath)) return {};
 	try {
 		return flattenConfig(yaml.parse(readFileSync(templatePath, 'utf8')) ?? {});
 	} catch (err) {
 		log(`Could not read the install template ${templatePath}: ${err}`, 'error');
 		return {};
 	}
+}
+
+function isRootConfigFile(path: string): boolean {
+	const realPath = (file: string) => {
+		try {
+			return realpathSync(file);
+		} catch {
+			return undefined;
+		}
+	};
+	const target = realPath(path);
+	return (
+		target !== undefined &&
+		[HARPER_CONFIG_FILE, HDB_CONFIG_FILE].some((name) => realPath(join(rootPath, name)) === target)
+	);
 }
 
 /** The template yields to this node's config file, which the clone writes over it. */

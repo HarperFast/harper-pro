@@ -31,10 +31,10 @@ function codecsOf(node, database) {
 	return [...codecs];
 }
 
-async function startLeader(ctx, extraConfig) {
+async function startLeader(ctx, key, extraConfig) {
 	const leaderCtx = { name: ctx.name, harper: { hostname: await getNextAvailableLoopbackAddress() } };
 	await startHarper(leaderCtx, { config: nodeConfig(leaderCtx.harper.hostname, extraConfig) });
-	const leader = leaderCtx.harper;
+	const leader = (ctx[key] = leaderCtx.harper);
 	await sendOperation(leader, { operation: 'create_table', database: DATABASE, table: TABLE, primary_key: 'id' });
 	await sendOperation(leader, {
 		operation: 'insert',
@@ -42,7 +42,6 @@ async function startLeader(ctx, extraConfig) {
 		table: TABLE,
 		records: [{ id: 'seeded', value: 'from the leader' }],
 	});
-	return leader;
 }
 
 async function cloneEnv(leader) {
@@ -93,9 +92,9 @@ suite(
 	{ timeout: 600_000 },
 	(ctx) => {
 		before(async () => {
-			[ctx.uncompressedLeader, ctx.defaultLeader] = await Promise.all([
-				startLeader(ctx, { storage: { compression: false } }),
-				startLeader(ctx),
+			await Promise.all([
+				startLeader(ctx, 'uncompressedLeader', { storage: { compression: false } }),
+				startLeader(ctx, 'defaultLeader'),
 			]);
 		});
 

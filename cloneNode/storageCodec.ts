@@ -4,7 +4,7 @@ import { CONFIG_PARAMS } from '../core/utility/hdbTerms.ts';
 const COMPRESSION = CONFIG_PARAMS.STORAGE_COMPRESSION;
 const ROCKS_COMPRESSION = CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION;
 
-/** Thrown once Harper is running, it ends the clone attempt, so the next start runs setup again. */
+/** Once Harper is running it ends the clone attempt, so the next start runs setup again; before install it exits. */
 export class CloneCodecRefusedError extends Error {}
 
 const isCompressionParam = (param: string) => param === COMPRESSION || param.startsWith(COMPRESSION + '_');
@@ -46,7 +46,8 @@ function assertLeaderCodecOpens(value: unknown): void {
 	throw new CloneCodecRefusedError(
 		`The leader's storage.rocks.compression ${typeof codec === 'string' ? JSON.stringify(codec) : `(a ${typeof codec})`} ` +
 			`is not available in this build of @harperfast/rocksdb-js (supported: ${supportedCompression.join(', ')}); ` +
-			'set storage.rocks.compression on this node'
+			'set storage.rocks.compression on this node, in its environment or command line, or in its configuration file ' +
+			'before its first start'
 	);
 }
 
