@@ -94,7 +94,6 @@ function compressionEnabled(configArgs: Record<string, any>): boolean | undefine
 	return undefined;
 }
 
-/** The environment that has `install()` open its first database under the settings `clonedArgs` will write. */
 export function codecEnvToStage(
 	clonedArgs: Record<string, any>,
 	installerReads: (param: string) => boolean

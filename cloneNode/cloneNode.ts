@@ -1359,10 +1359,7 @@ async function rocksDatabasesOpened(): Promise<boolean> {
 	return opened.some((name) => databaseStorageEngines(name).has('rocksdb'));
 }
 
-/**
- * Before this node creates a user database or joins the leader, either of which would write under the codec RocksDB
- * fixed for the process at its first open rather than the one the config now names.
- */
+/** RocksDB keeps its first open's codec for the process, which user databases and replicated data would inherit. */
 async function assertRunningCodecMatchesConfig(): Promise<void> {
 	const { getRocksCompression, toRocksCompression } = await import('../core/resources/databases.js');
 	const running = getRocksCompression();
