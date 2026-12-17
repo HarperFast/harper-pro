@@ -46,8 +46,7 @@ function assertLeaderCodecOpens(value: unknown): void {
 	throw new CloneCodecRefusedError(
 		`The leader's storage.rocks.compression ${typeof codec === 'string' ? JSON.stringify(codec) : `(a ${typeof codec})`} ` +
 			`is not available in this build of @harperfast/rocksdb-js (supported: ${supportedCompression.join(', ')}); ` +
-			'set storage.rocks.compression on this node, in its environment or command line, or in its configuration file ' +
-			'before its first start'
+			'set storage.rocks.compression on this node, in its environment, command line or install template'
 	);
 }
 
