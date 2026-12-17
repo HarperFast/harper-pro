@@ -54,7 +54,13 @@ import {
 	reusableCloneAttemptId,
 } from './cloneAttempt.ts';
 import { createBackoff } from '../replication/backoff.ts';
-import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
+import { composeClonedConfigArgs } from './clonedConfig.ts';
+import {
+	assertSupportedRocksCodec,
+	codecEnvToStage,
+	codecMismatchMessage,
+	configuredRocksCodec,
+} from './storageCodec.ts';
 import {
 	isExplicitDatabaseSubscription,
 	isReplicatedDatabase as isReplicatedDatabaseUnder,
@@ -278,17 +284,21 @@ export async function cloneNode(): Promise<void> {
 			joined: Boolean(resumeMarker.replicationEstablished),
 		});
 	}
-	if (!usingCertAuth && !resumeMarker) {
-		// Request to leader to verify connectivity and credentials before proceeding with clone
-		// Cannot check if cloning with WS - module initialization order prevents access to required variables
-		await leaderRequest({ operation: OPERATIONS_ENUM.GET_STATUS });
-	}
-
 	// Install Harper if this is a fresh clone or if the system database does not exist
 	const systemDBPath: string = getDBPath(SYSTEM_SCHEMA_NAME);
 	const systemExists: boolean = pathExists(systemDBPath);
-	if (freshClone || !systemExists) {
-		await installHarper();
+	const installing = freshClone || !systemExists;
+	// Cannot reach the leader with certificate auth before Harper starts: that identity is in the system database
+	let codecEnv: Record<string, string> = {};
+	if (!usingCertAuth && installing) {
+		// RocksDB keeps the codec of its first open for the whole process, so install opens under the cloned settings
+		codecEnv = codecEnvToStage(clonedConfigArgs(await requestLeaderConfiguration()), installerReadsSetting);
+	} else if (!usingCertAuth && !resumeMarker) {
+		// Request to leader to verify connectivity and credentials before proceeding with clone
+		await leaderRequest({ operation: OPERATIONS_ENUM.GET_STATUS });
+	}
+	if (installing) {
+		await installHarper(codecEnv);
 	}
 
 	// Custody clone gate (#166): latch BEFORE Harper starts (and on every clone-mode boot, resume
@@ -455,10 +465,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	const traceFile = process.env.CLONE_SETUP_TRACE_FILE;
 	if (traceFile) appendFileSync(traceFile, `${Date.now()}\n`);
 
-	const leaderConfigData = await leaderRequest({ operation: OPERATIONS_ENUM.GET_CONFIGURATION });
-	if (!leaderConfigData.hasOwnProperty('rootPath')) {
-		throw new Error('Leader config data check failed: rootPath is missing from leader config response');
-	}
+	const leaderConfigData = await requestLeaderConfiguration();
 	const leaderStatus = await leaderClusterStatus();
 	const { databases: shardedDatabases, maps } = await readLeaderShardMaps(leaderStatus);
 	const { shard, description } = resolveShard(leaderConfigData, leaderStatus, maps, priorMarker);
@@ -471,6 +478,7 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	writeSyncStartedMarker({ startedAt: syncStartedAt, replicationEstablished: false });
 
 	const clonedConfig = cloneConfig(leaderConfigData, shard);
+	await assertRunningCodecMatchesConfig();
 	const { registerConfirmationDefaults } = await import('../replication/knownNodes.ts');
 	const { recordLocksConfiguredFrom } = await import('../replication/recordLockConfig.ts');
 	// an environment overlay was already in this thread's settings at startup; the leader's value was not
@@ -1252,54 +1260,47 @@ async function installLeaderShardMaps(maps: any[]): Promise<void> {
 
 function cloneConfig(leaderConfigData: Record<string, any>, shard: number | undefined): Record<string, any> {
 	log('Cloning config from leader');
-
-	// Build base configuration with node-specific settings
-	const configData: Record<string, any> = {
-		rootpath: rootPath,
-		node_hostname: nodeHostname,
-	};
-
-	if (replicationPort) {
-		configData[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
-	}
-
-	const flattenedLeaderConfig: Record<string, any> = flattenConfig(leaderConfigData);
-	for (const [param, value] of Object.entries(flattenedLeaderConfig)) {
-		// Skip objects (except arrays) and explicitly excluded parameters
-		const isNonArrayObject = value !== null && typeof value === 'object' && !Array.isArray(value);
-		if (isNonArrayObject || CONFIG_TO_EXCLUDE_FROM_CLONE[param]) {
-			continue;
-		}
-
-		// Skip component packages/ports that reference local leader paths
-		if ((param.includes('_package') || param.includes('_port')) && value?.includes?.('hdb/components')) {
-			continue;
-		}
-
-		// Only add config if not already present in local config
-		if (!hdbConfig[param]) {
-			configData[param] = flattenedLeaderConfig[param];
-		}
-	}
-
-	// Override with local config values (excluding nested objects, but including databases array)
-	for (const [param, value] of Object.entries(hdbConfig)) {
-		const isNonArrayObject = param !== 'databases' && typeof value === 'object' && !Array.isArray(value);
-		if (isNonArrayObject) {
-			continue;
-		}
-
-		configData[param] = value;
-	}
-
-	// Apply command-line and environment variable overrides
-	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
-	Object.assign(configData, cliArgs);
+	const configData = clonedConfigArgs(leaderConfigData);
 	if (shard !== undefined) configData[CONFIG_PARAMS.REPLICATION_SHARD] = shard;
+	if (!installerReadsSetting(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION))
+		assertSupportedRocksCodec(configData[CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION]);
 
 	// Write final configuration to file
 	createConfigFile(configData, true);
 	return configData;
+}
+
+function clonedConfigArgs(leaderConfigData: Record<string, any>): Record<string, any> {
+	const nodeArgs: Record<string, any> = { rootpath: rootPath, node_hostname: nodeHostname };
+	if (replicationPort) nodeArgs[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
+	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
+	return composeClonedConfigArgs(leaderConfigData, hdbConfig, nodeArgs, cliArgs);
+}
+
+/** Whether a layer `install()` reads itself sets `param`: a CLI argument, an environment variable or `HARPER_*_CONFIG`. */
+function installerReadsSetting(param: string): boolean {
+	if (assignCMDENVVariables([param], true)[param] !== undefined) return true;
+	let value: any = composedConfig;
+	for (const key of param.split('_')) value = value?.[key];
+	return value !== undefined;
+}
+
+/**
+ * Runs before this node creates a user database or joins the leader, either of which would write under the codec
+ * RocksDB fixed for the process at its first open rather than the one the config now names.
+ */
+async function assertRunningCodecMatchesConfig(): Promise<void> {
+	const { databases, databaseStorageEngines, getRocksCompression, toRocksCompression } =
+		await import('../core/resources/databases.js');
+	const opened = [SYSTEM_SCHEMA_NAME, ...Object.keys(databases)]; // system is not enumerable
+	if (!opened.some((name) => databaseStorageEngines(name).has('rocksdb'))) return;
+	const running = getRocksCompression();
+	const configured = configuredRocksCodec(
+		envMgr.get(CONFIG_PARAMS.STORAGE_COMPRESSION),
+		envMgr.get(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION),
+		toRocksCompression
+	);
+	if (running !== configured) throw new Error(codecMismatchMessage(running, configured));
 }
 
 /**
@@ -1447,6 +1448,19 @@ function leaderRequest(
 	);
 }
 
+async function requestLeaderConfiguration(): Promise<Record<string, any>> {
+	const leaderConfigData = await leaderRequest({ operation: OPERATIONS_ENUM.GET_CONFIGURATION });
+	if (
+		!leaderConfigData ||
+		typeof leaderConfigData !== 'object' ||
+		Array.isArray(leaderConfigData) ||
+		!Object.hasOwn(leaderConfigData, 'rootPath')
+	) {
+		throw new Error('Leader config data check failed: rootPath is missing from leader config response');
+	}
+	return leaderConfigData;
+}
+
 function leaderHTTPTarget(): LeaderHTTPTarget {
 	return {
 		url: leaderURL,
@@ -1521,7 +1535,7 @@ function log(message: string, level: LogLevel = 'notify'): void {
 /**
  * Installs Harper as the base for the clone operation
  */
-async function installHarper(): Promise<void> {
+async function installHarper(codecEnv: Record<string, string>): Promise<void> {
 	log(`Clone installing ${PRODUCT_NAME} at root path: ${rootPath}`);
 
 	if (usingCertAuth || leaderToken) {
@@ -1541,7 +1555,18 @@ async function installHarper(): Promise<void> {
 	const { install, setIgnoreExisting } = await import('../core/utility/install/installer.js');
 
 	setIgnoreExisting(true);
-	await install();
+	const previous = Object.keys(codecEnv).map((name) => [name, process.env[name]] as const);
+	if (previous.length) log(`Installing with the cloned storage settings ${JSON.stringify(codecEnv)}`);
+	Object.assign(process.env, codecEnv);
+	try {
+		await install();
+	} finally {
+		// A later start reads them from the config file; left here they would pass for an operator's own setting
+		for (const [name, value] of previous) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
 }
 
 /**

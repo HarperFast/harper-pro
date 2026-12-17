@@ -59,3 +59,20 @@ came from an older binary: setup replays, and a shard only in its config file is
 
 **Where.** `cloneShard.ts` (`chooseCloneShard`), `cloneNode.ts` (`readLeaderShardMaps`, `cloneSchemas`),
 `syncMonitor.ts` (`checkSyncStatus`). Test: `integrationTests/cluster/cloneShardedLeader.test.mjs`.
+
+## A clone opens RocksDB under the codec its configuration names
+
+**Invariant.** A clone writes under the RocksDB codec its written config names. Core fixes one codec for the process at
+the first open (`getRocksCompression`), so a credential or token clone that installs hands `install()` the codec
+settings its cloned config will carry, and a clone whose running codec still differs once that config is written stops
+setup before it creates a user database or joins the leader.
+
+**Why.** Cloning writes the leader's config after install and `main()` have opened the system database. Otherwise the
+first process writes every user database and all replicated data under the default codec while the file names
+another, and the workers restarted under that file cannot reopen the families the main thread holds. A certificate
+clone cannot ask the leader first, since its TLS identity is in `hdb_certificate`, so it relies on the stop; its system
+database keeps the first codec unless the node sets `storage.compression` before its first start.
+
+**Where.** `cloneNode.ts` (`installHarper`, `installerReadsSetting`, `assertRunningCodecMatchesConfig`);
+`clonedConfig.ts` (`composeClonedConfigArgs`, which staging and `cloneConfig` share so they agree on precedence);
+`storageCodec.ts`. Tests: `unitTests/cloneNode/storageCodec.test.mjs`, `integrationTests/cloneNode/cloneCompression.test.mjs`.
