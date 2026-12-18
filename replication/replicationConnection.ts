@@ -127,7 +127,7 @@ import {
 	enabledDatabases,
 	urlToNodeName,
 } from './replicator.ts';
-import { redactOperationForLog } from './logRedaction.ts';
+import { redactOperationForLog, redactOperationResponseForLog } from './logRedaction.ts';
 import { CopyCursorWatermark } from './copyCursorWatermark.ts';
 import {
 	CONFIRMATION_STATUS_POSITION,
@@ -3053,8 +3053,16 @@ export const COPY_DEPRIORITIZED_TABLES = ['hdb_analytics'];
 // must be re-read after a copyApply base copy (whose snapshot rows carry no per-row audit events): a
 // whole-table "reload" marker is emitted for each once the system-DB copy is durable. hdb_nodes feeds
 // peer discovery / outbound subscriptions, hdb_certificate feeds CA install, hdb_waf_rules feeds each
-// worker's compiled matcher. (harper-pro#489)
-export const SYSTEM_RELOAD_TABLES = ['hdb_nodes', 'hdb_certificate', 'hdb_waf_rules'];
+// worker's compiled matcher, hdb_secret feeds each thread's decrypted secrets snapshot, and hdb_user /
+// hdb_role feed re-authorization of live subscriptions and MCP sessions. (harper-pro#489)
+export const SYSTEM_RELOAD_TABLES = [
+	'hdb_nodes',
+	'hdb_certificate',
+	'hdb_waf_rules',
+	'hdb_secret',
+	'hdb_user',
+	'hdb_role',
+];
 
 /**
  * Order a database's table names for a base copy: COPY_PRIORITY_TABLES first (in listed order), then
@@ -4146,6 +4154,48 @@ type CopyPassState = {
 	/** The `[seq, id]` row this pass's marks were written to. */
 	routeId?: number;
 };
+
+/**
+ * Whether `pass` is a base copy whose rows are not yet durable at its start, so a sequence update at or past
+ * that start names rows still committing.
+ */
+export function copyPassAwaitingDurableStart(pass: CopyPassState | undefined, seqId: number): pass is CopyPassState {
+	return Boolean(
+		pass && !pass.restored && !pass.seqDurableAtCopyStart && pass.startTime > 0 && seqId >= pass.startTime
+	);
+}
+
+/**
+ * One connection's received-version watermark. Clone sync verification reads a watermark at the copy's start
+ * as "the copy is here", but the sequence update that carries it is decoded while the copied rows are still
+ * committing. So a version at or past an undurable pass's start is held, and published when the pass sets
+ * `seqDurableAtCopyStart`. A projection publishes no cursor and has no such commit, so it is never held.
+ */
+export function createReceivedVersionHold(publish: (version: number) => void) {
+	let held = 0;
+	let heldFor: CopyPassState | undefined;
+	return {
+		note(version: number, pass: CopyPassState | undefined, projectionCopy: boolean) {
+			if (projectionCopy || !copyPassAwaitingDurableStart(pass, version)) return publish(version);
+			// a new pass must not publish what the pass it replaced was holding
+			held = heldFor === pass ? Math.max(held, version) : version;
+			heldFor = pass;
+		},
+		/** `pass` is now durable at its start. A commit of a pass since replaced releases nothing. */
+		release(pass: CopyPassState) {
+			if (heldFor !== pass) return;
+			const version = held;
+			held = 0;
+			heldFor = undefined;
+			publish(version);
+		},
+		/** A copy pass is starting: a late commit of the pass it replaces must publish nothing. */
+		drop() {
+			held = 0;
+			heldFor = undefined;
+		},
+	};
+}
 
 /**
  * Restores `partialHistory: false` once a full base copy has both received `COPY_COMPLETE` and durably
@@ -6582,6 +6632,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (holedOrigins.size === 0 || pendingOriginFloors.size === 0) return;
 		for (const id of holedOrigins.keys()) pendingOriginFloors.drop(id);
 	}
+	const receivedVersion = createReceivedVersionHold((version) => {
+		replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
+			// ensure monotonicity
+			version,
+			replicationSharedStatus[RECEIVED_VERSION_POSITION]
+		);
+	});
 	function seqUpdateEndTxn(seqId: number, originFloors?: ReceivedOriginFloor[], releasePending = false): any {
 		if (projectionCopy)
 			return {
@@ -6591,14 +6648,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				onFailure: onFrameFailure,
 			};
 		const originCursors = takeDurableOriginCursors();
-		const copyPassForSeq =
-			currentCopyPass &&
-			!currentCopyPass.restored &&
-			!currentCopyPass.seqDurableAtCopyStart &&
-			currentCopyPass.startTime > 0 &&
-			seqId >= currentCopyPass.startTime
-				? currentCopyPass
-				: undefined;
+		const copyPassForSeq = copyPassAwaitingDurableStart(currentCopyPass, seqId) ? currentCopyPass : undefined;
 		if (copyPassForSeq) {
 			const hasFloors = Boolean(originFloors || (releasePending && pendingOriginFloors.size > 0));
 			const flushCopyOnCommit = copyApplyActive() && inCopyMode;
@@ -6615,6 +6665,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// a base copy holds every table from its start: the route's history is whole again, so the
 						// mark rides this update, after the copied rows are durable
 						copyPassForSeq.seqDurableAtCopyStart = true;
+						// the flush was awaited: this socket or this pass may have been replaced meanwhile
+						if (!connectionSuperseded() && copyPassForSeq.passId === copyWatermark.currentPass)
+							receivedVersion.release(copyPassForSeq);
 						tryRestoreCopyPass(copyPassForSeq, event);
 					}
 					if (hasFloors) {
@@ -8887,7 +8940,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							server.operation(data, { user: authorization, replicatedFrom }, !isAuthorizedNode).then(
 								async (response) => {
 									try {
-										logger.debug?.('Requested request from finished', remoteNodeName, response);
+										logger.debug?.(
+											'Requested request from finished',
+											remoteNodeName,
+											redactOperationResponseForLog(data.operation, response)
+										);
 										// Drain streaming responses (e.g. get_analytics) into a concrete value so this
 										// single replication message can be encoded — see materializeOperationResponse.
 										response = await materializeOperationResponse(response);
@@ -8909,7 +8966,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						break;
 					case OPERATION_RESPONSE: {
 						const pending = awaitingResponse.get(data.requestId);
-						logger.debug?.('Received completed operation request', remoteNodeName, data);
+						// An answer does not name its operation, and a `get_key` answer is a private key.
+						logger.debug?.('Received completed operation request', remoteNodeName, {
+							requestId: data.requestId,
+							error: data.error,
+						});
 						if (!pending) break;
 						if (data.error) pending.reject(operationAnswerError(data));
 						else pending.resolve(data);
@@ -9144,6 +9205,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						pendingCopyCursorRemovalNodeId = undefined;
 						clearTimeout(copyCursorRemovalRetryTimer);
 						copyCursorRemovalRetryTimer = undefined;
+						receivedVersion.drop();
 						currentCopyPass = {
 							passId: copyWatermark.currentPass,
 							startTime: data,
@@ -9324,11 +9386,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							)
 						);
 						getSharedStatus();
-						replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
-							// ensure monotonicity
-							lastSequenceIdReceived,
-							replicationSharedStatus[RECEIVED_VERSION_POSITION]
-						);
+						receivedVersion.note(lastSequenceIdReceived, currentCopyPass, projectionCopy);
 
 						replicationSharedStatus[RECEIVED_TIME_POSITION] = Date.now();
 						replicationSharedStatus[RECEIVING_STATUS_POSITION] = RECEIVING_STATUS_WAITING;
@@ -11917,11 +11975,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// this is an empty txn ending, but need to record the timestamps
 					decoder.position++;
 					lastSequenceIdReceived = sequenceIdReceived = decoder.readFloat64();
-					replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
-						// ensure monotonicity
-						lastSequenceIdReceived,
-						replicationSharedStatus[RECEIVED_VERSION_POSITION]
-					);
+					receivedVersion.note(lastSequenceIdReceived, currentCopyPass, projectionCopy);
 					replicationSharedStatus[RECEIVED_TIME_POSITION] = Date.now();
 					replicationSharedStatus[RECEIVING_STATUS_POSITION] = RECEIVING_STATUS_WAITING;
 					// Clamp: an empty sequence update carries no commit/blob-durability gate, so while any blob is
@@ -12377,8 +12431,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// During a bulk copy, do NOT advance the received-version watermark per copied record:
 				// records arrive in primary-key order carrying their original (possibly newest) versions, so a
 				// single record at the leader's latest timestamp would otherwise let checkSyncStatus mark the
-				// clone Available with rows still uncopied. The watermark is advanced to copyStartTime by the
-				// single end_txn after the whole copy (the REMOTE_SEQUENCE_UPDATE branch above).
+				// clone Available with rows still uncopied. The watermark is advanced to copyStartTime once the
+				// single end_txn after the whole copy has committed (`receivedVersion`).
 				// this node's own writes returned after a restart carry its clock, not the sender's position
 				if (!inCopyMode && !recordedFrameTxnLogKey && localSourceNodeId !== 0) {
 					recordedFrameTxnLogKey = true;
@@ -12628,6 +12682,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							lastDurableSequenceId >= currentCopyPass.startTime
 						) {
 							currentCopyPass.seqDurableAtCopyStart = true;
+							if (!connectionSuperseded() && copyFramePass === copyWatermark.currentPass)
+								receivedVersion.release(currentCopyPass);
 							tryRestoreCopyPass(currentCopyPass, endTxnEvent);
 						}
 					}

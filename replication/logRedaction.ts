@@ -55,3 +55,13 @@ export function redactOperationForLog(operation: any): any {
 	}
 	return masked ?? operation;
 }
+
+// Operations that answer with key material and nothing else (`get_key` answers `{ message: <PEM> }`), so
+// no field of the reply is safe to log.
+const KEY_REPLY_OPERATIONS = new Set(['get_key']);
+
+/** A reply is masked like a request: a `get_ssh_key` reply carries the private key in `key`. */
+export function redactOperationResponseForLog(operationName: unknown, response: any): any {
+	if (KEY_REPLY_OPERATIONS.has(operationName as string)) return '[redacted]';
+	return redactOperationForLog(response);
+}

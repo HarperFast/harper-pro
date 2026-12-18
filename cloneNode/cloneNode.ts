@@ -37,13 +37,15 @@ import {
 	JWT_ENUM,
 	SYSTEM_TABLE_NAMES,
 } from '../core/utility/hdbTerms.ts';
-import { fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
+import { extractKeyMaterial, fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
 import { ApplicationCloneError, cloneFilesystemOnlyApplications, streamsPackages } from './applicationClone.ts';
 import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
 import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader } from './leaderRequest.ts';
 import { assertResumedShard, chooseCloneShard, CloneShardRefusedError, requireLeaderMaps } from './cloneShard.ts';
 import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
 import { monitorSyncLoop } from './syncMonitor.ts';
+import { refreshServingWorkers } from './workerRefresh.ts';
+import { secretsKeyRefusal } from './secretsKeyClone.ts';
 import {
 	CLONE_COPY_FAILURE_MESSAGE,
 	CLONE_COMPLETION_GRACE_MS,
@@ -591,7 +593,13 @@ async function finishCloneSetup(): Promise<boolean> {
 		return false;
 	}
 
-	await cloneEnvSecretsKeys();
+	try {
+		await cloneEnvSecretsKeys();
+	} catch (err) {
+		// Marked complete without it, the next start would generate a key the cluster cannot read.
+		await stopUnfinishedClone(`Clone from leader node ${leaderURL} failed to obtain the secrets key (${err})`);
+		return false;
+	}
 
 	try {
 		await cloneSSHKeys();
@@ -704,9 +712,11 @@ function clearSyncStartedMarker(): void {
 /**
  * Result of monitoring clone synchronization.
  * - `synced`: sync was confirmed and `availability` was published as Available.
- * - `skipped`: sync monitoring was disabled (skip-sync-monitor); `availability` is left untouched.
- * - `failed`: sync was not confirmed (stall timeout, missing targets, or a failed status write);
- *   `availability` is left Unavailable and the node must not be marked as cloned.
+ * - `skipped`: sync monitoring was disabled (skip-sync-monitor); `availability` was published as
+ *   Available without verifying sync.
+ * - `failed`: sync was not confirmed (stall timeout, missing targets), the workers could not be
+ *   restarted onto the cloned state, or the Available write failed; `availability` is left
+ *   Unavailable and the node must not be marked as cloned.
  */
 type SyncOutcome = 'synced' | 'skipped' | 'failed';
 
@@ -722,6 +732,10 @@ type SyncOutcome = 'synced' | 'skipped' | 'failed';
  * forward whenever replication data arrives — plus an absolute ceiling sized from the leader's
  * reported bytes, so a copy that keeps receiving without converging still reaches a verdict.
  *
+ * Available is published only after `refreshClonedWorkers`. With the monitor skipped nothing says
+ * `hdb_secret` has arrived by then, so that path delivers the cloned keys to the workers but not
+ * the `processEnv` secrets of a copy still in flight.
+ *
  * `targetTimestamps`/`totalBytes` are the snapshot taken when the wait began (fresh attempt) or
  * pinned in the resume marker (restart) — the caller decides which; this function never talks to
  * the leader itself.
@@ -734,13 +748,16 @@ async function monitorSync(
 	const { set: setStatus } = await import('../core/server/status/index.js');
 
 	if (skipSyncMonitor) {
-		// Best-effort Available: also clears an Unavailable persisted by a prior failed attempt
-		// (hdb_status is not replicated and survives restarts).
-		log('Skipping sync monitor (skip-sync-monitor); marking node Available without verifying sync');
+		// Also clears an Unavailable persisted by a prior failed attempt (hdb_status is not
+		// replicated and survives restarts).
+		log('Skipping sync monitor (skip-sync-monitor); not verifying sync before marking node Available');
+		if (!(await refreshClonedWorkers())) return 'failed';
 		try {
 			await setStatus({ id: 'availability', status: 'Available' });
 		} catch (err) {
-			log(`Failed to set availability status to Available: ${err}`, 'error');
+			// Marked cloned without it, no later start would publish it.
+			log(`Failed to set availability status to Available: ${err}; not marking node as cloned`, 'error');
+			return 'failed';
 		}
 		return 'skipped';
 	}
@@ -828,6 +845,8 @@ async function monitorSync(
 	if (outcome === 'synced') {
 		log('All databases synchronized');
 
+		if (!(await refreshClonedWorkers())) return 'failed';
+
 		// Only report Available — and let the caller finalize the clone — once the status
 		// write itself succeeds. A failed write must not be treated as a successful sync,
 		// otherwise the node would be marked cloned without a readiness signal.
@@ -859,6 +878,22 @@ async function monitorSync(
 		'error'
 	);
 	return 'failed';
+}
+
+/** Returns false, having logged why, when a worker that started before key setup and sync may still be serving. */
+async function refreshClonedWorkers(): Promise<boolean> {
+	log('Restarting workers to load the cloned keys and replicated secrets');
+	const { restartWorkers, isProcessShuttingDown } = await import('../core/server/threads/manageThreads.js');
+	// A shutdown that begins between two replacements ends the restart early, with counters that read as success.
+	const failure =
+		(await refreshServingWorkers((types) => restartWorkers(types))) ??
+		(isProcessShuttingDown() ? 'the process is shutting down' : undefined);
+	if (failure === undefined) return true;
+	log(
+		`Could not restart workers onto the cloned keys and secrets (${failure}); leaving availability Unavailable and not marking node as cloned`,
+		'error'
+	);
+	return false;
 }
 
 /**
@@ -1057,11 +1092,11 @@ async function cloneJWTKeys(): Promise<void> {
 	writeFileSync(join(keysDir, JWT_ENUM.JWT_PRIVATE_KEY_NAME), privateKey);
 	writeFileSync(join(keysDir, JWT_ENUM.JWT_PASSPHRASE_NAME), passphrase);
 
-	// Harper is already running by this point, so the operations API may have served an early Bearer-auth
-	// request and cached the install-generated JWT keys in-process. Those just got overwritten on disk;
-	// drop the cache so the next token verify/sign reads the cloned leader keys instead of finishing the
-	// clone Available while still authing with the pre-clone key set. Dynamically imported to avoid the
-	// module's load-time env.initSync() running before rootPath is initialized.
+	// Harper is already running by this point, so this thread may have served an early Bearer-auth
+	// request and cached the install-generated JWT keys. Those just got overwritten on disk; drop the
+	// cache so the next token verify/sign here reads the cloned leader keys. Each worker holds a cache
+	// of its own, which only replacing the worker clears (refreshClonedWorkers). Dynamically imported to
+	// avoid the module's load-time env.initSync() running before rootPath is initialized.
 	const { clearJWTRSAKeysCache } = await import('../core/security/tokenAuthentication.js');
 	clearJWTRSAKeysCache();
 }
@@ -1070,54 +1105,63 @@ async function cloneJWTKeys(): Promise<void> {
  * Clones the cluster-shared env-secrets private key (file custody tier) from the leader so this
  * node can decrypt `enc:v1:` secret values. Fetched under the stable active-key alias, then
  * persisted under its per-kid filename (the kid is derived from the key material itself).
- * Best-effort: a leader without file-tier custody has no key to serve. NOTE: the leader serves
- * custody keys only to node-identity (cert-auth) requests, so a credential/token-auth clone
- * cannot fetch this key — without it, this node generates its own keypair on first boot and
- * cannot decrypt secrets encrypted for the cluster.
+ * A leader's refusal is not a failure: one without file-tier custody has no key to serve, and
+ * one serves it only to a peer it verified by certificate, so a credential/token-auth clone
+ * gets none and generates its own keypair on its first normal boot. Throws when the transfer
+ * itself fails.
  */
 async function cloneEnvSecretsKeys(): Promise<void> {
+	const { custodySource, activateFileCustodyFromDisk } = await import('../security/keyCustody.js');
+	const source = custodySource();
+	if (source === 'injected' || source === 'disabled') {
+		// A key file beside injected material makes the next start refuse to choose between them,
+		// and a refused selection would not load one.
+		log(
+			source === 'injected'
+				? 'This node was given its secrets key; not cloning one from the leader'
+				: 'Secret custody is disabled on this node; not cloning a secrets key from the leader'
+		);
+		return;
+	}
+	if (!usingCertAuth) {
+		// The gate stays latched, as it does for a refusal below.
+		log(
+			'A leader serves its env-secrets key only to a node it verified by certificate, so this clone has none: ' +
+				'clone with certificate authentication, or provide the key to this node'
+		);
+		return;
+	}
+	// dynamic import: keep module-load side effects (rootPath resolution) out of the install path
+	const { ACTIVE_CUSTODY_KEY_NAME, persistActiveKeyFile } = await import('../security/fileKeyCustody.js');
+	let result: unknown;
 	try {
-		// dynamic import: keep module-load side effects (rootPath resolution) out of the install path
-		const { ACTIVE_CUSTODY_KEY_NAME, privateKeyFileNameFor, kidOfPrivateKeyPem } =
-			await import('../security/fileKeyCustody.js');
-		const result: Record<string, any> = await leaderRequest({
-			operation: 'get_key',
-			name: ACTIVE_CUSTODY_KEY_NAME,
-		});
-		if (result?.message) {
-			const kid = kidOfPrivateKeyPem(result.message);
-			// the keys dir usually exists by now (boot creates it), but a fresh clone must not
-			// depend on that
-			mkdirSync(join(rootPath, LICENSE_KEY_DIR_NAME), { recursive: true });
-			writeFileSync(join(rootPath, LICENSE_KEY_DIR_NAME, privateKeyFileNameFor(kid)), result.message, {
-				mode: 0o600,
-			});
-			log('Cloned env-secrets key');
-			// Component startup ran custody-dormant under the clone gate; lift it and register the
-			// cloned key now (core's deferred replay then heals any queued .env values on this
-			// thread). Worker threads that started before this point stay dormant until the next
-			// restart — they load the key from disk on boot.
-			const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
-			setCloneBootstrapInProgress(false);
-			const { activateFileCustodyFromDisk } = await import('../security/keyCustody.js');
-			if (activateFileCustodyFromDisk()) {
-				log('Registered env-secrets custody with the cloned key');
-			}
-		}
-		// no leader key (or fetch refused): the gate stays latched, so this bootstrap session
-		// cannot generate a divergent keypair; a normal (post-clone) boot generates if the cluster
-		// truly has no key
+		result = await leaderRequest({ operation: 'get_key', name: ACTIVE_CUSTODY_KEY_NAME });
 	} catch (err) {
-		if (/Key not found/i.test(String(err))) {
-			log('Leader has no env-secrets key to clone');
-		} else {
+		const refusal = secretsKeyRefusal(err);
+		if (!refusal) throw err;
+		// The gate stays latched, so this bootstrap session cannot generate a divergent keypair; a
+		// normal (post-clone) boot generates one if the cluster truly has no key.
+		if (refusal === 'absent') log('Leader has no env-secrets key to clone');
+		else
 			log(
-				`Error cloning env-secrets key: ${err} (custody keys are served to node-identity requests only; ` +
-					'credential/token-auth clones cannot fetch them — use certificate auth or provision the key)',
+				`Leader did not serve its env-secrets key: ${err} (a leader from before it served that key to ` +
+					'certificate-verified nodes refuses every request for it: upgrade the leader, or provide the key to this node)',
 				'error'
 			);
-		}
+		return;
 	}
+	const privateKeyPem = extractKeyMaterial(result);
+	if (!privateKeyPem) throw new Error('the leader answered get_key without a key');
+	const clonedKid = persistActiveKeyFile(privateKeyPem);
+	log('Cloned env-secrets key');
+	// Register the cloned key on this thread (core's deferred replay then heals any queued .env
+	// values here) and lift the clone gate. Worker threads load the key from disk when they start,
+	// so the ones already running keep what they started with until refreshClonedWorkers replaces them.
+	if (!activateFileCustodyFromDisk(clonedKid))
+		throw new Error('the cloned env-secrets key could not be loaded from disk as the active key');
+	const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
+	setCloneBootstrapInProgress(false);
+	log('Registered env-secrets custody with the cloned key');
 }
 
 /**

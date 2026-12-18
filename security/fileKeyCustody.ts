@@ -15,9 +15,23 @@
  * this repo's #505 `envSecretCrypto.ts`) so core and Pro share one wire format.
  */
 import { join } from 'node:path';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { generateKeyPairSync, createPublicKey } from 'node:crypto';
+import {
+	closeSync,
+	existsSync,
+	fsyncSync,
+	futimesSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs';
+import { generateKeyPairSync, createPrivateKey, createPublicKey } from 'node:crypto';
 import { fingerprintOf } from '../core/utility/secretEnvelope.ts';
+import { fsyncDirectory } from '../core/utility/durableFile.ts';
 import { getPrivateKeys } from '../core/security/keys.js';
 import { getHdbBasePath } from '../core/utility/environment/environmentManager.js';
 import { LICENSE_KEY_DIR_NAME } from '../core/utility/hdbTerms.ts';
@@ -42,8 +56,8 @@ const PUBLIC_SUFFIX = '.public.pem';
 export const ACTIVE_CUSTODY_KEY_NAME = 'envSecrets.private.pem';
 
 /**
- * True for key-store names holding cluster secret-custody private keys. `get_key` refuses to
- * serve these to anything but internal / node-identity (`bypass_auth`) requests (#166).
+ * True for key-store names holding cluster secret-custody private keys. `get_key` serves these
+ * only to a peer node verified by certificate (#166).
  */
 export function isCustodyKeyName(name: string): boolean {
 	return name.startsWith(FILE_PREFIX) && name.endsWith(PRIVATE_SUFFIX);
@@ -138,6 +152,58 @@ export function ensureFileKeys(): CustodyKeys {
 	writeFileSync(join(dir, privateKeyFileNameFor(kid)), privateKey, { mode: 0o600 });
 	writeFileSync(join(dir, `${FILE_PREFIX}${kid.slice(0, 8)}${PUBLIC_SUFFIX}`), publicKey, { mode: 0o644 });
 	return { keys: new Map([[kid, privateKey as string]]), activeKid: kid };
+}
+
+/**
+ * Persist a private key received from the cluster as the active one. `loadFileKeys` takes the newest
+ * file as active, so the file is dated past every key already here: beside an install's own key, an
+ * older or equal date would leave this node sealing secrets to a key no peer holds. Renamed into
+ * place after an fsync, since a truncated key file is skipped at the next start, which would make
+ * the install's own key active again.
+ */
+export function persistActiveKeyFile(privateKeyPem: string): string {
+	const keyType = createPrivateKey(privateKeyPem).asymmetricKeyType;
+	if (keyType !== 'rsa') throw new Error(`an env-secrets key must be an RSA private key (got ${keyType})`);
+	const kid = kidOfPrivateKeyPem(privateKeyPem);
+	const dir = keysDir();
+	mkdirSync(dir, { recursive: true });
+	const file = privateKeyFileNameFor(kid);
+	// The name carries 8 hex digits of the fingerprint, so another key can already hold it.
+	let heldPem: string | undefined;
+	try {
+		heldPem = readFileSync(join(dir, file), 'utf8');
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+	}
+	let held: string | undefined;
+	try {
+		if (heldPem !== undefined) held = kidOfPrivateKeyPem(heldPem);
+	} catch {
+		// not a key: no node can be using it, so it is replaced
+	}
+	if (held !== undefined && held !== kid) throw new Error(`env-secrets key file ${file} holds a different key`);
+	let newest = 0;
+	for (const other of privateKeyFiles(dir)) {
+		if (other !== file) newest = Math.max(newest, statSync(join(dir, other)).mtimeMs);
+	}
+	const pending = join(dir, `.${file}.${process.pid}.pending`);
+	try {
+		const fd = openSync(pending, 'w', 0o600);
+		try {
+			writeFileSync(fd, privateKeyPem);
+			const date = new Date(Math.max(Date.now(), newest + 1000));
+			futimesSync(fd, date, date);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(pending, join(dir, file));
+	} catch (error) {
+		rmSync(pending, { force: true });
+		throw error;
+	}
+	fsyncDirectory(dir);
+	return kid;
 }
 
 /**
