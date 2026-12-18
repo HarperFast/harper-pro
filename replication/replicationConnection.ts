@@ -12422,8 +12422,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// During a bulk copy, do NOT advance the received-version watermark per copied record:
 				// records arrive in primary-key order carrying their original (possibly newest) versions, so a
 				// single record at the leader's latest timestamp would otherwise let checkSyncStatus mark the
-				// clone Available with rows still uncopied. The watermark is advanced to copyStartTime by the
-				// single end_txn after the whole copy (the REMOTE_SEQUENCE_UPDATE branch above).
+				// clone Available with rows still uncopied. The watermark is advanced to copyStartTime once the
+				// single end_txn after the whole copy has committed (`receivedVersion`).
 				// this node's own writes returned after a restart carry its clock, not the sender's position
 				if (!inCopyMode && !recordedFrameTxnLogKey && localSourceNodeId !== 0) {
 					recordedFrameTxnLogKey = true;

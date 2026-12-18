@@ -75,23 +75,31 @@ secrets it puts in `process.env` as it loads its components. The workers serving
 secrets need no restart: the base copy's reload marker reaches each thread's live subscription
 (`SYSTEM_RELOAD_TABLES` in `replication/replicationConnection.ts`).
 
+**Synchronized means durable.** The sync monitor reads the received-version watermark at the copy's start
+as "the copy is here". The sequence update carrying that version is decoded while the copied rows are still
+committing, so the connection holds it until the pass is durable at its start
+(`createReceivedVersionHold` in `replication/replicationConnection.ts`). Otherwise the replacement workers
+load before the rows they are replaced for can be read.
+
 **The secrets key.** The leader serves it only to a peer it verified by certificate (`keyResolver` in
-`security/keyService.ts`), so a credential clone gets none. A refusal, or a leader with no key, lets the
-clone continue; a transfer that fails any other way stops it (`secretsKeyRefusal`), because a node marked
-cloned without the key generates its own at its next start. A node whose key was injected fetches none: a
+`security/keyService.ts`), so a clone that authenticates another way does not ask. For a certificate clone
+a refusal (a leader from before this), or a leader with no key, lets the clone continue; a transfer that
+fails any other way stops it (`secretsKeyRefusal`), because a node marked cloned without the key generates
+its own at its next start. A node whose key was injected fetches none: a
 key file beside injected material disables custody at the next start. On a clone over an install that has
 a key, the main thread reloads from disk (`activateFileCustodyFromDisk`), so it and the new workers hold
 both keys and encrypt with the cloned one: the newest key file is the active one, so `persistActiveKeyFile`
 dates the cloned file past every other.
 
-**Limits.** The sync monitor's watermark says the last copy frame arrived, not that it committed, so a
-`processEnv` secret in a final batch that commits after a replacement worker has loaded is missing there
-until a worker next starts. A clone that skips the sync monitor restarts its workers too, with the same gap
-for a copy still in flight. Job workers are not restarted. With `threads.count: 0` the components already
+**Limits.** Only the base copy is held to durable. A row written on the leader after the copy began arrives
+by ordinary replication, whose watermark advances on receipt, so a `processEnv` secret set during the
+clone can be missing from a replacement worker until a worker next starts. A clone that skips the sync
+monitor restarts its workers without waiting for the copy at all. Job workers are not restarted. With `threads.count: 0` the components already
 loaded on the main thread keep the environment they loaded with. A sync marker written with setup complete
 by a binary that could not fetch the key resumes without fetching it.
 
 **Where.** `cloneNode.ts` (`refreshClonedWorkers`, `monitorSync`, `cloneEnvSecretsKeys`), `workerRefresh.ts`
 (`refreshServingWorkers`), `secretsKeyClone.ts`. Tests: `unitTests/cloneNode/workerRefresh.test.mjs`,
 `unitTests/cloneNode/secretsKeyClone.test.mjs`, `unitTests/security/keyCustodyComponent.test.mjs`,
+`unitTests/replication/receivedVersionHold.test.mjs`,
 `integrationTests/cloneNode/cloneSecretsAndKeys.test.mjs`.
