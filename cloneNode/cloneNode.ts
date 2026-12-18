@@ -712,10 +712,11 @@ function clearSyncStartedMarker(): void {
 /**
  * Result of monitoring clone synchronization.
  * - `synced`: sync was confirmed and `availability` was published as Available.
- * - `skipped`: sync monitoring was disabled (skip-sync-monitor); `availability` is left untouched.
- * - `failed`: sync was not confirmed (stall timeout, missing targets, or a failed status write), or
- *   the workers could not be restarted onto the cloned state; `availability` is left Unavailable and
- *   the node must not be marked as cloned.
+ * - `skipped`: sync monitoring was disabled (skip-sync-monitor); `availability` was published as
+ *   Available without verifying sync.
+ * - `failed`: sync was not confirmed (stall timeout, missing targets), the workers could not be
+ *   restarted onto the cloned state, or the Available write failed; `availability` is left
+ *   Unavailable and the node must not be marked as cloned.
  */
 type SyncOutcome = 'synced' | 'skipped' | 'failed';
 
@@ -747,14 +748,16 @@ async function monitorSync(
 	const { set: setStatus } = await import('../core/server/status/index.js');
 
 	if (skipSyncMonitor) {
-		// Best-effort Available: also clears an Unavailable persisted by a prior failed attempt
-		// (hdb_status is not replicated and survives restarts).
+		// Also clears an Unavailable persisted by a prior failed attempt (hdb_status is not
+		// replicated and survives restarts).
 		log('Skipping sync monitor (skip-sync-monitor); not verifying sync before marking node Available');
 		if (!(await refreshClonedWorkers())) return 'failed';
 		try {
 			await setStatus({ id: 'availability', status: 'Available' });
 		} catch (err) {
-			log(`Failed to set availability status to Available: ${err}`, 'error');
+			// As on the monitored path: marked cloned without it, no later start would publish it.
+			log(`Failed to set availability status to Available: ${err}; not marking node as cloned`, 'error');
+			return 'failed';
 		}
 		return 'skipped';
 	}
