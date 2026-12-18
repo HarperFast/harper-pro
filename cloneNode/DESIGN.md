@@ -59,3 +59,28 @@ came from an older binary: setup replays, and a shard only in its config file is
 
 **Where.** `cloneShard.ts` (`chooseCloneShard`), `cloneNode.ts` (`readLeaderShardMaps`, `cloneSchemas`),
 `syncMonitor.ts` (`checkSyncStatus`). Test: `integrationTests/cluster/cloneShardedLeader.test.mjs`.
+
+## A clone is Available only after its workers are replaced onto what it cloned
+
+**Invariant.** A clone that monitors its sync publishes `Available` only after `refreshClonedWorkers` has
+replaced its HTTP and replication workers, which happens after key setup and after the system database has
+synchronized. A restart that is declined, keeps a worker on its old thread or leaves a replacement unstarted
+fails the clone: the node stays Unavailable and uncloned, and the next start replays setup.
+
+**Why.** A worker takes three things only when it starts: its JWT key cache
+(`clearJWTRSAKeysCache` clears the calling thread alone), the file-tier secrets key, and the `processEnv`
+secrets its components read from `process.env` as they load. The workers serving until then started before
+`setNode`, so they hold the install's own JWT keys, no secrets key and none of the leader's secrets. The
+restart also runs the main thread's load cycle, which is what puts `processEnv` secrets in the environment
+the new workers copy. Scoped secrets need no restart: the base copy's reload marker reaches each thread's
+live subscription (`SYSTEM_RELOAD_TABLES` in `replication/replicationConnection.ts`).
+
+**Limits.** A clone that skips the sync monitor restarts its workers too, but a `processEnv` secret whose
+copy is still in flight is not in the environment they start with. Job workers are not restarted. With
+`threads.count: 0` the components already loaded on the main thread keep the environment they loaded with.
+The leader serves its secrets key only to a peer it verified by certificate (`keyResolver` in
+`security/keyService.ts`), so a credential clone gets none and cannot decrypt the secrets it replicated.
+
+**Where.** `cloneNode.ts` (`refreshClonedWorkers`, `monitorSync`), `workerRefresh.ts`
+(`refreshServingWorkers`). Tests: `unitTests/cloneNode/workerRefresh.test.mjs`,
+`integrationTests/cloneNode/cloneSecretsAndKeys.test.mjs`.

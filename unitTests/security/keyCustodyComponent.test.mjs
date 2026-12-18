@@ -4,7 +4,8 @@
  *    decryptor slot + deferred-env replay flush), workerData provider registration probe.
  *  - ambiguity refusal: injected material + on-disk key → no custody, explicit config demanded.
  *  - dormancy: no material anywhere → nothing registered, loadEnv skip/defer behavior intact.
- *  - get_key custody-name gate: 403 without bypass_auth, served with it; other keys unaffected.
+ *  - get_key custody-name gate: served only to a certificate-admitted node whose dispatch bypasses
+ *    authorization; a body bypass_auth, or either half alone, is refused; other keys unaffected.
  *  - regression (core owns get_secrets_public_key): Pro startup never registers that operation.
  */
 import assert from 'node:assert/strict';
@@ -252,26 +253,86 @@ describe('keyCustody component', () => {
 		assert.equal(getPrivateKeys().get(fileModule.privateKeyFileNameFor(kid)), filePem);
 	});
 
-	it('get_key serves custody keys only to bypass_auth (internal / node-identity) requests', async () => {
-		assert.notEqual(getKeyExecute, undefined);
-		const { getPrivateKeys } = await import('#src/core/security/keys');
-		getPrivateKeys().set(fileModule.ACTIVE_CUSTODY_KEY_NAME, 'CUSTODY-PEM');
-		getPrivateKeys().set('unrelated.key', 'UNRELATED-PEM');
-		try {
-			// external-style request (bypass_auth stripped by the HTTP layer): refused with 403
-			await assert.rejects(getKeyExecute({ name: fileModule.ACTIVE_CUSTODY_KEY_NAME }), (error) => {
+	describe('get_key custody-name gate', () => {
+		let getPrivateKeys;
+		let runWithOperationAuthorizationBypass;
+		let SHARDING_CERTIFICATE_PRINCIPAL;
+		const custodyRequest = (extra) => ({ operation: 'get_key', name: fileModule.ACTIVE_CUSTODY_KEY_NAME, ...extra });
+		const certificateNode = () => ({ name: 'node-a', [SHARDING_CERTIFICATE_PRINCIPAL]: 'node-a' });
+		const assertRefused = (promise) =>
+			assert.rejects(promise, (error) => {
 				assert.match(error.message, /node-identity/);
 				assert.equal(error.statusCode, 403);
 				return true;
 			});
-			// node-identity / internal request: served
-			assert.equal(await getKeyExecute({ name: fileModule.ACTIVE_CUSTODY_KEY_NAME, bypass_auth: true }), 'CUSTODY-PEM');
-			// non-custody keys keep the existing behavior
-			assert.equal(await getKeyExecute({ name: 'unrelated.key' }), 'UNRELATED-PEM');
-		} finally {
+
+		before(async () => {
+			({ getPrivateKeys } = await import('#src/core/security/keys'));
+			({ runWithOperationAuthorizationBypass } =
+				await import('#src/core/server/serverHelpers/operationAuthorizationState'));
+			({ SHARDING_CERTIFICATE_PRINCIPAL } = await import('#src/replication/shardingBootstrapRpc'));
+		});
+		beforeEach(() => {
+			getPrivateKeys().set(fileModule.ACTIVE_CUSTODY_KEY_NAME, 'CUSTODY-PEM');
+			getPrivateKeys().set('unrelated.key', 'UNRELATED-PEM');
+		});
+		afterEach(() => {
 			getPrivateKeys().delete(fileModule.ACTIVE_CUSTODY_KEY_NAME);
 			getPrivateKeys().delete('unrelated.key');
-		}
+		});
+
+		it('serves a certificate-admitted node through the dispatch the replication server uses', async () => {
+			assert.notEqual(getKeyExecute, undefined);
+			// server.operation(body, { user }, false) is replicationConnection's OPERATION_REQUEST dispatch
+			const reply = await serverUtilities.operation(custodyRequest(), { user: certificateNode() }, false);
+			assert.equal(reply.message, 'CUSTODY-PEM');
+		});
+
+		it('refuses a body bypass_auth or bypassAuth, which no dispatch reads', async () => {
+			for (const spoof of [{ bypass_auth: true }, { bypassAuth: true }]) {
+				await assertRefused(getKeyExecute(custodyRequest(spoof)));
+				await assertRefused(getKeyExecute(custodyRequest({ ...spoof, hdb_user: certificateNode() })));
+				await assertRefused(
+					serverUtilities.operation(
+						custodyRequest(spoof),
+						{ user: { role: { permission: { super_user: true } } } },
+						true
+					)
+				);
+			}
+		});
+
+		it('refuses a bypassed dispatch from a node that was not admitted by certificate', async () => {
+			// what the replication server passes for a node it matched by IP address
+			for (const hdb_user of [{ name: 'node-a', replicates: true }, undefined]) {
+				await assertRefused(
+					runWithOperationAuthorizationBypass(true, () => getKeyExecute(custodyRequest({ hdb_user })))
+				);
+			}
+			// a principal string in the body is not the symbol the replication server sets
+			await assertRefused(
+				runWithOperationAuthorizationBypass(true, () =>
+					getKeyExecute(custodyRequest({ hdb_user: { name: 'node-a', shardingCertificatePrincipal: 'node-a' } }))
+				)
+			);
+			// a certificate for one node does not admit a principal claiming another name
+			await assertRefused(
+				runWithOperationAuthorizationBypass(true, () =>
+					getKeyExecute(custodyRequest({ hdb_user: { name: 'node-b', [SHARDING_CERTIFICATE_PRINCIPAL]: 'node-a' } }))
+				)
+			);
+		});
+
+		it('refuses a certificate-admitted node whose dispatch enforces authorization', async () => {
+			await assertRefused(getKeyExecute(custodyRequest({ hdb_user: certificateNode() })));
+			await assertRefused(
+				runWithOperationAuthorizationBypass(false, () => getKeyExecute(custodyRequest({ hdb_user: certificateNode() })))
+			);
+		});
+
+		it('leaves non-custody keys as they were', async () => {
+			assert.equal(await getKeyExecute({ name: 'unrelated.key' }), 'UNRELATED-PEM');
+		});
 	});
 
 	it('never registers get_secrets_public_key (core owns that operation)', async () => {

@@ -44,6 +44,7 @@ import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader }
 import { assertResumedShard, chooseCloneShard, CloneShardRefusedError, requireLeaderMaps } from './cloneShard.ts';
 import { cloneSSHKeysFromLeader } from './sshKeyClone.ts';
 import { monitorSyncLoop } from './syncMonitor.ts';
+import { refreshServingWorkers } from './workerRefresh.ts';
 import {
 	CLONE_COPY_FAILURE_MESSAGE,
 	CLONE_COMPLETION_GRACE_MS,
@@ -705,8 +706,9 @@ function clearSyncStartedMarker(): void {
  * Result of monitoring clone synchronization.
  * - `synced`: sync was confirmed and `availability` was published as Available.
  * - `skipped`: sync monitoring was disabled (skip-sync-monitor); `availability` is left untouched.
- * - `failed`: sync was not confirmed (stall timeout, missing targets, or a failed status write);
- *   `availability` is left Unavailable and the node must not be marked as cloned.
+ * - `failed`: sync was not confirmed (stall timeout, missing targets, or a failed status write), or
+ *   the workers could not be restarted onto the cloned state; `availability` is left Unavailable and
+ *   the node must not be marked as cloned.
  */
 type SyncOutcome = 'synced' | 'skipped' | 'failed';
 
@@ -721,6 +723,10 @@ type SyncOutcome = 'synced' | 'skipped' | 'failed';
  * Polls at regular intervals until sync completes, failing only on a stall — the deadline slides
  * forward whenever replication data arrives — plus an absolute ceiling sized from the leader's
  * reported bytes, so a copy that keeps receiving without converging still reaches a verdict.
+ *
+ * Available is published only after `refreshClonedWorkers`. With the monitor skipped nothing says
+ * `hdb_secret` has arrived by then, so that path delivers the cloned keys to the workers but not
+ * the `processEnv` secrets of a copy still in flight.
  *
  * `targetTimestamps`/`totalBytes` are the snapshot taken when the wait began (fresh attempt) or
  * pinned in the resume marker (restart) — the caller decides which; this function never talks to
@@ -737,6 +743,7 @@ async function monitorSync(
 		// Best-effort Available: also clears an Unavailable persisted by a prior failed attempt
 		// (hdb_status is not replicated and survives restarts).
 		log('Skipping sync monitor (skip-sync-monitor); marking node Available without verifying sync');
+		if (!(await refreshClonedWorkers())) return 'failed';
 		try {
 			await setStatus({ id: 'availability', status: 'Available' });
 		} catch (err) {
@@ -828,6 +835,8 @@ async function monitorSync(
 	if (outcome === 'synced') {
 		log('All databases synchronized');
 
+		if (!(await refreshClonedWorkers())) return 'failed';
+
 		// Only report Available — and let the caller finalize the clone — once the status
 		// write itself succeeds. A failed write must not be treated as a successful sync,
 		// otherwise the node would be marked cloned without a readiness signal.
@@ -859,6 +868,22 @@ async function monitorSync(
 		'error'
 	);
 	return 'failed';
+}
+
+/**
+ * The workers running at this point started before `finishCloneSetup` and before the system database
+ * synchronized. Returns false, having logged why, when any of them may still be serving.
+ */
+async function refreshClonedWorkers(): Promise<boolean> {
+	log('Restarting workers to load the cloned keys and replicated secrets');
+	const { restartWorkers } = await import('../core/server/threads/manageThreads.js');
+	const failure = await refreshServingWorkers((types) => restartWorkers(types));
+	if (failure === undefined) return true;
+	log(
+		`Could not restart workers onto the cloned keys and secrets (${failure}); leaving availability Unavailable and not marking node as cloned`,
+		'error'
+	);
+	return false;
 }
 
 /**
@@ -1057,11 +1082,11 @@ async function cloneJWTKeys(): Promise<void> {
 	writeFileSync(join(keysDir, JWT_ENUM.JWT_PRIVATE_KEY_NAME), privateKey);
 	writeFileSync(join(keysDir, JWT_ENUM.JWT_PASSPHRASE_NAME), passphrase);
 
-	// Harper is already running by this point, so the operations API may have served an early Bearer-auth
-	// request and cached the install-generated JWT keys in-process. Those just got overwritten on disk;
-	// drop the cache so the next token verify/sign reads the cloned leader keys instead of finishing the
-	// clone Available while still authing with the pre-clone key set. Dynamically imported to avoid the
-	// module's load-time env.initSync() running before rootPath is initialized.
+	// Harper is already running by this point, so this thread may have served an early Bearer-auth
+	// request and cached the install-generated JWT keys. Those just got overwritten on disk; drop the
+	// cache so the next token verify/sign here reads the cloned leader keys. Each worker holds a cache
+	// of its own, which only replacing the worker clears (refreshClonedWorkers). Dynamically imported to
+	// avoid the module's load-time env.initSync() running before rootPath is initialized.
 	const { clearJWTRSAKeysCache } = await import('../core/security/tokenAuthentication.js');
 	clearJWTRSAKeysCache();
 }
@@ -1095,8 +1120,8 @@ async function cloneEnvSecretsKeys(): Promise<void> {
 			log('Cloned env-secrets key');
 			// Component startup ran custody-dormant under the clone gate; lift it and register the
 			// cloned key now (core's deferred replay then heals any queued .env values on this
-			// thread). Worker threads that started before this point stay dormant until the next
-			// restart — they load the key from disk on boot.
+			// thread). Worker threads load the key from disk when they start, so the ones already
+			// running stay dormant until refreshClonedWorkers replaces them.
 			const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
 			setCloneBootstrapInProgress(false);
 			const { activateFileCustodyFromDisk } = await import('../security/keyCustody.js');

@@ -17,6 +17,7 @@ import {
 	writeReloadMarkerWithRetry,
 } from '#src/replication/replicationConnection';
 import { WAF_RULE_TABLE } from '#src/waf/waf';
+import { SYSTEM_TABLE_NAMES } from '#src/core/utility/hdbTerms';
 
 const withMarker = { writeReloadMarker: () => {} };
 
@@ -58,6 +59,21 @@ describe('SYSTEM_RELOAD_TABLES', () => {
 		// a table emptied on the leader must still re-drive it, so the copied-set cannot gate this
 		expect(shouldEmitCopyReloadMarker(true, WAF_RULE_TABLE, withMarker, new Set())).to.equal(true);
 	});
+
+	// Each has a subscriber in core that derives per-thread state from the table and re-reads it on a
+	// reload event: the secrets snapshot (components/componentSecrets.ts) and the user-change
+	// notification behind live-subscription re-authorization (security/user.ts).
+	for (const [purpose, tableName] of [
+		['secrets', SYSTEM_TABLE_NAMES.SECRET_TABLE_NAME],
+		['user', SYSTEM_TABLE_NAMES.USER_TABLE_NAME],
+		['role', SYSTEM_TABLE_NAMES.ROLE_TABLE_NAME],
+	]) {
+		it(`names the ${purpose} table, so a copy re-drives the subscribers that cache it`, () => {
+			expect(tableName).to.be.a('string');
+			expect(SYSTEM_RELOAD_TABLES).to.include(tableName);
+			expect(shouldEmitCopyReloadMarker(true, tableName, withMarker, new Set())).to.equal(true);
+		});
+	}
 });
 
 describe('writeReloadMarkerWithRetry', () => {

@@ -127,7 +127,7 @@ import {
 	enabledDatabases,
 	urlToNodeName,
 } from './replicator.ts';
-import { redactOperationForLog } from './logRedaction.ts';
+import { redactOperationForLog, redactOperationResponseForLog } from './logRedaction.ts';
 import { CopyCursorWatermark } from './copyCursorWatermark.ts';
 import {
 	CONFIRMATION_STATUS_POSITION,
@@ -3053,8 +3053,16 @@ export const COPY_DEPRIORITIZED_TABLES = ['hdb_analytics'];
 // must be re-read after a copyApply base copy (whose snapshot rows carry no per-row audit events): a
 // whole-table "reload" marker is emitted for each once the system-DB copy is durable. hdb_nodes feeds
 // peer discovery / outbound subscriptions, hdb_certificate feeds CA install, hdb_waf_rules feeds each
-// worker's compiled matcher. (harper-pro#489)
-export const SYSTEM_RELOAD_TABLES = ['hdb_nodes', 'hdb_certificate', 'hdb_waf_rules'];
+// worker's compiled matcher, hdb_secret feeds each thread's decrypted secrets snapshot, and hdb_user /
+// hdb_role feed re-authorization of live subscriptions and MCP sessions. (harper-pro#489)
+export const SYSTEM_RELOAD_TABLES = [
+	'hdb_nodes',
+	'hdb_certificate',
+	'hdb_waf_rules',
+	'hdb_secret',
+	'hdb_user',
+	'hdb_role',
+];
 
 /**
  * Order a database's table names for a base copy: COPY_PRIORITY_TABLES first (in listed order), then
@@ -8887,7 +8895,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							server.operation(data, { user: authorization, replicatedFrom }, !isAuthorizedNode).then(
 								async (response) => {
 									try {
-										logger.debug?.('Requested request from finished', remoteNodeName, response);
+										logger.debug?.(
+											'Requested request from finished',
+											remoteNodeName,
+											redactOperationResponseForLog(data.operation, response)
+										);
 										// Drain streaming responses (e.g. get_analytics) into a concrete value so this
 										// single replication message can be encoded — see materializeOperationResponse.
 										response = await materializeOperationResponse(response);
@@ -8909,7 +8921,12 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						break;
 					case OPERATION_RESPONSE: {
 						const pending = awaitingResponse.get(data.requestId);
-						logger.debug?.('Received completed operation request', remoteNodeName, data);
+						logger.debug?.(
+							'Received completed operation request',
+							remoteNodeName,
+							// which operation an unmatched answer belongs to is unknown, so none of it is logged
+							pending ? redactOperationResponseForLog(pending.operation, data) : { requestId: data.requestId }
+						);
 						if (!pending) break;
 						if (data.error) pending.reject(operationAnswerError(data));
 						else pending.resolve(data);
@@ -14730,6 +14747,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}, timeoutMs).unref()
 				: undefined;
 			awaitingResponse.set(requestId, {
+				operation: operation.operation,
 				resolve(result) {
 					clearTimeout(timer);
 					resolve(result);
