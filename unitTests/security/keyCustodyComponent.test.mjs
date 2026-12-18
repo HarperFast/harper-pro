@@ -9,7 +9,7 @@
  *  - regression (core owns get_secrets_public_key): Pro startup never registers that operation.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { generateKeyPairSync } from 'node:crypto';
@@ -180,6 +180,47 @@ describe('keyCustody component', () => {
 		assert.equal(core.getSecretCustody().getPublicKey().fingerprint, kid);
 		const { getPrivateKeys } = await import('#src/core/security/keys');
 		assert.equal(getPrivateKeys().get(fileModule.ACTIVE_CUSTODY_KEY_NAME), pem);
+	});
+
+	it("clone over an existing install: the cloned key becomes active here, and the install's own key still decrypts", async () => {
+		custodyModule.startOnMainThread();
+		const ownKid = core.getSecretCustody().getPublicKey().fingerprint;
+		const ownPublicPem = core.getSecretCustody().getPublicKey().publicKey;
+
+		const pem = makePem();
+		const kid = fileModule.kidOfPrivateKeyPem(pem);
+		const clonedPath = join(baseDir, 'keys', fileModule.privateKeyFileNameFor(kid));
+		writeFileSync(clonedPath, pem, { mode: 0o600 });
+		// the newest key file is the active one, and both were written within the clock's resolution
+		const later = new Date(Date.now() + 60_000);
+		utimesSync(clonedPath, later, later);
+
+		assert.equal(custodyModule.activateFileCustodyFromDisk(), true);
+		assert.equal(core.getSecretCustody().getPublicKey().fingerprint, kid);
+		const { getPrivateKeys } = await import('#src/core/security/keys');
+		assert.equal(getPrivateKeys().get(fileModule.ACTIVE_CUSTODY_KEY_NAME), pem);
+		const underOwnKey = envFile.ENV_ENCRYPTED_PREFIX + envelope.encryptEnvelope('own-plain', ownPublicPem, ownKid);
+		assert.equal(core.getSecretDecryptor()(underOwnKey), 'own-plain');
+		assert.equal(custodyModule.isInjectedCustodyActive(), false);
+	});
+
+	it('an injected key is reported, and a key file on disk never replaces it', () => {
+		const injectedPem = makePem();
+		process.env[injectedModule.SECRETS_KEY_B64_ENV] = Buffer.from(injectedPem).toString('base64');
+		custodyModule.startOnMainThread();
+		assert.equal(custodyModule.isInjectedCustodyActive(), true);
+
+		const pem = makePem();
+		mkdirSync(join(baseDir, 'keys'), { recursive: true });
+		writeFileSync(join(baseDir, 'keys', fileModule.privateKeyFileNameFor(fileModule.kidOfPrivateKeyPem(pem))), pem, {
+			mode: 0o600,
+		});
+		assert.equal(custodyModule.activateFileCustodyFromDisk(), false);
+		assert.equal(
+			core.getSecretCustody().getPublicKey().fingerprint,
+			fileModule.kidOfPrivateKeyPem(injectedPem),
+			'the injected key is still the one in use'
+		);
 	});
 
 	it('aborts instead of regenerating when key files exist but cannot be read', () => {

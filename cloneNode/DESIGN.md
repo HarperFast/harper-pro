@@ -64,23 +64,32 @@ came from an older binary: setup replays, and a shard only in its config file is
 
 **Invariant.** A clone that monitors its sync publishes `Available` only after `refreshClonedWorkers` has
 replaced its HTTP and replication workers, which happens after key setup and after the system database has
-synchronized. A restart that is declined, keeps a worker on its old thread or leaves a replacement unstarted
-fails the clone: the node stays Unavailable and uncloned, and the next start replays setup.
+synchronized. A restart that is declined, reports nothing, keeps a worker on its old thread or leaves a
+replacement unstarted fails the clone: the node stays Unavailable and uncloned. The next start skips the setup
+it completed, monitors the sync again and retries the restart.
 
 **Why.** A worker takes three things only when it starts: its JWT key cache
 (`clearJWTRSAKeysCache` clears the calling thread alone), the file-tier secrets key, and the `processEnv`
-secrets its components read from `process.env` as they load. The workers serving until then started before
-`setNode`, so they hold the install's own JWT keys, no secrets key and none of the leader's secrets. The
-restart also runs the main thread's load cycle, which is what puts `processEnv` secrets in the environment
-the new workers copy. Scoped secrets need no restart: the base copy's reload marker reaches each thread's
-live subscription (`SYSTEM_RELOAD_TABLES` in `replication/replicationConnection.ts`).
+secrets it puts in `process.env` as it loads its components. The workers serving until then started before
+`setNode`, so they hold the install's own JWT keys, no secrets key and none of the leader's secrets. Scoped
+secrets need no restart: the base copy's reload marker reaches each thread's live subscription
+(`SYSTEM_RELOAD_TABLES` in `replication/replicationConnection.ts`).
 
-**Limits.** A clone that skips the sync monitor restarts its workers too, but a `processEnv` secret whose
-copy is still in flight is not in the environment they start with. Job workers are not restarted. With
-`threads.count: 0` the components already loaded on the main thread keep the environment they loaded with.
-The leader serves its secrets key only to a peer it verified by certificate (`keyResolver` in
-`security/keyService.ts`), so a credential clone gets none and cannot decrypt the secrets it replicated.
+**The secrets key.** The leader serves it only to a peer it verified by certificate (`keyResolver` in
+`security/keyService.ts`), so a credential clone gets none. A refusal, or a leader with no key, lets the
+clone continue; a transfer that fails any other way stops it (`secretsKeyRefusal`), because a node marked
+cloned without the key generates its own at its next start. A node whose key was injected fetches none: a
+key file beside injected material disables custody at the next start. On a clone over an install that has
+a key, the main thread reloads from disk (`activateFileCustodyFromDisk`), so it and the new workers hold
+both keys and encrypt with the cloned one.
 
-**Where.** `cloneNode.ts` (`refreshClonedWorkers`, `monitorSync`), `workerRefresh.ts`
-(`refreshServingWorkers`). Tests: `unitTests/cloneNode/workerRefresh.test.mjs`,
+**Limits.** The sync monitor's watermark says the last copy frame arrived, not that it committed, so a
+`processEnv` secret in a final batch that commits after a replacement worker has loaded is missing there
+until a worker next starts. A clone that skips the sync monitor restarts its workers too, with the same gap
+for a copy still in flight. Job workers are not restarted. With `threads.count: 0` the components already
+loaded on the main thread keep the environment they loaded with.
+
+**Where.** `cloneNode.ts` (`refreshClonedWorkers`, `monitorSync`, `cloneEnvSecretsKeys`), `workerRefresh.ts`
+(`refreshServingWorkers`), `secretsKeyClone.ts`. Tests: `unitTests/cloneNode/workerRefresh.test.mjs`,
+`unitTests/cloneNode/secretsKeyClone.test.mjs`, `unitTests/security/keyCustodyComponent.test.mjs`,
 `integrationTests/cloneNode/cloneSecretsAndKeys.test.mjs`.

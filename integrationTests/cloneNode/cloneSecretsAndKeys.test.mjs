@@ -16,7 +16,7 @@
  */
 import { suite, test, before, after } from 'node:test';
 import assert from 'node:assert';
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startHarper, killHarper, getNextAvailableLoopbackAddress, targz } from '@harperfast/integration-testing';
 import { readLog, sendOperation, stopAndTeardownNodes, waitForCondition } from '../cluster/clusterShared.mjs';
@@ -52,7 +52,6 @@ async function probe(node, authorization, signal = AbortSignal.timeout(30_000)) 
 	return { status: response.status, body };
 }
 
-/** The worker's answer, which must be a 200. */
 async function probeWorker(node, authorization) {
 	const { status, body } = await probe(node, authorization);
 	assert.equal(status, 200, `${node.hostname} answered ${status}: ${JSON.stringify(body)}`);
@@ -142,10 +141,12 @@ suite('A joining node receives secrets and keys on every worker', { timeout: 900
 			rejectUnauthorized: false,
 		});
 		await killHarper(context);
-		// That first start generated a secrets key of this node's own, which a node provisioned to clone never has.
-		for (const file of custodyKeyFiles(joined)) rmSync(join(joined.dataRootDir, 'keys', file));
+		// That first start generated a secrets key of this node's own, which the clone starts up holding.
+		const ownKeyFiles = custodyKeyFiles(joined);
 		const leaderKeyFiles = custodyKeyFiles(leader);
 		assert.equal(leaderKeyFiles.length, 1, 'the leader holds one file-tier secrets key');
+		assert.equal(ownKeyFiles.length, 1, 'the joining node holds one file-tier secrets key');
+		assert.notDeepEqual(ownKeyFiles, leaderKeyFiles, "and it is not the leader's");
 
 		// Replicates only during the clone, after the worker that boots with it has loaded its components.
 		await sendOperation(leader, {
@@ -214,9 +215,17 @@ suite('A joining node receives secrets and keys on every worker', { timeout: 900
 			"the leader accepts the clone's token, so the clone signs with the cluster's key"
 		);
 
-		assert.deepEqual(custodyKeyFiles(clone), leaderKeyFiles, "the clone holds the leader's secrets key and no other");
+		assert.deepEqual(
+			custodyKeyFiles(clone).sort(),
+			[...ownKeyFiles, ...leaderKeyFiles].sort(),
+			"the clone holds the leader's secrets key beside its own"
+		);
 		const publicKey = (node) => sendOperation(node, { operation: 'get_secrets_public_key' });
-		assert.equal((await publicKey(clone)).fingerprint, (await publicKey(leader)).fingerprint);
+		assert.equal(
+			(await publicKey(clone)).fingerprint,
+			(await publicKey(leader)).fingerprint,
+			"the clone encrypts new secrets with the cluster's key"
+		);
 
 		await waitForCondition(
 			async (signal) => (await sendOperation(clone, { operation: 'get_configuration' }, { signal })).cloned === true,

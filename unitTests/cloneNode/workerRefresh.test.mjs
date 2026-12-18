@@ -1,8 +1,3 @@
-/**
- * A clone publishes Available only after the workers that booted during it have been replaced, since
- * those hold the install's JWT keys, no custody key, and a `process.env` materialized before the
- * secrets replicated. `refreshServingWorkers` decides whether that replacement can be relied on.
- */
 import assert from 'node:assert';
 import { refreshServingWorkers } from '#src/cloneNode/workerRefresh';
 import { THREAD_TYPES } from '#src/core/utility/hdbTerms';
@@ -19,11 +14,8 @@ describe('refreshServingWorkers', () => {
 		assert.strictEqual(restarted[0].includes(THREAD_TYPES.JOB), false);
 	});
 
-	it('accepts a restart that reports nothing, as one handed to another thread does', async () => {
-		assert.strictEqual(await refreshServingWorkers(async () => undefined), undefined);
-	});
-
 	for (const [result, reason] of [
+		[undefined, /reported no result/],
 		[{ declined: true }, /shutting down/],
 		[{ workersKeptOnOldCode: 2, replacementsNotStarted: 0 }, /2 worker\(s\) were not replaced/],
 		[{ workersKeptOnOldCode: 0, replacementsNotStarted: 1 }, /1 replacement worker\(s\) did not start/],

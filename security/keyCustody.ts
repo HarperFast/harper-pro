@@ -56,6 +56,7 @@ export const CUSTODY_WORKER_DATA_KEY = 'secretCustody';
 // (ambiguous/invalid selection) so the in-process start() cannot fall through to the on-disk key
 // that the selection just refused.
 let activated = false;
+let injected = false;
 let disabled = false;
 let unregisterWorkerDataProvider: (() => void) | undefined;
 
@@ -67,6 +68,7 @@ function setWorkerDataProvider(provider: (options: { name?: string }) => unknown
 /** Reset module state (selection + workerData provider). Intended for tests. */
 export function resetKeyCustodyForTests(): void {
 	activated = false;
+	injected = false;
 	disabled = false;
 	setCloneBootstrapInProgress(false);
 	resetInjectedIngestionForTests();
@@ -124,9 +126,15 @@ export function chooseProvider(explicit: unknown, injectedPresent: boolean, file
 	return injectedPresent ? 'injected' : 'file';
 }
 
-function activate(custodyKeys: CustodyKeys): void {
+function activate(custodyKeys: CustodyKeys, tier: 'file' | 'injected'): void {
 	registerSecretCustody(buildCustody(custodyKeys));
 	activated = true;
+	injected = tier === 'injected';
+}
+
+/** Whether this process holds its secrets key from the platform, which a key file on disk would contradict at the next start. */
+export function isInjectedCustodyActive(): boolean {
+	return injected;
 }
 
 // Custody stays off — latched in-process (single-thread mode runs start() in the same process,
@@ -172,7 +180,7 @@ export function startOnMainThread(options?: { provider?: string }): void {
 				return;
 			}
 			setWorkerDataProvider(makeWorkerDataProvider(custodyKeys));
-			activate(custodyKeys);
+			activate(custodyKeys, 'injected');
 			return;
 		}
 		case 'file': {
@@ -189,7 +197,7 @@ export function startOnMainThread(options?: { provider?: string }): void {
 			}
 			const custodyKeys = ensureFileKeys();
 			registerCustodyKeysInKeyStore(custodyKeys);
-			activate(custodyKeys);
+			activate(custodyKeys, 'file');
 			return;
 		}
 	}
@@ -197,16 +205,18 @@ export function startOnMainThread(options?: { provider?: string }): void {
 
 /**
  * Load the file-tier key(s) from disk and register custody — called by cloneNode after the
- * leader's key has been cloned, when component startup ran custody-dormant under the clone gate.
- * No-op (returns false) if custody is already active in this process: an already-active tier is
- * never silently replaced; a newly cloned key file becomes part of the map on the next boot.
+ * leader's key has been cloned. Component startup ran custody-dormant under the clone gate, or,
+ * on a clone over an existing install, with the key that install already had: then this registers
+ * what the next start would, both keys with the cloned one active, so this thread and the workers
+ * that load from disk agree on the key they encrypt with. Returns false for a refused selection
+ * or an injected key, neither of which a file may replace.
  */
 export function activateFileCustodyFromDisk(): boolean {
-	if (activated || disabled) return false;
+	if (disabled || injected) return false;
 	const fileKeys = loadFileKeys();
 	if (!fileKeys) return false;
 	registerCustodyKeysInKeyStore(fileKeys);
-	activate(fileKeys);
+	activate(fileKeys, 'file');
 	return true;
 }
 
@@ -242,7 +252,7 @@ export function start(options?: { provider?: string }): void {
 		return;
 	}
 	if (delivered?.mode === 'injected' && explicit !== 'file') {
-		activate({ keys: new Map(Object.entries(delivered.keys!)), activeKid: delivered.activeKid! });
+		activate({ keys: new Map(Object.entries(delivered.keys!)), activeKid: delivered.activeKid! }, 'injected');
 		return;
 	}
 	// Spawn paths that copy the environment before the main thread ingested (e.g. dynamic threads)
@@ -251,7 +261,7 @@ export function start(options?: { provider?: string }): void {
 	const injectedPem = ingestInjectedMaterial();
 	if (injectedPem !== undefined && explicit !== 'file') {
 		try {
-			activate(custodyKeysFromPem(injectedPem));
+			activate(custodyKeysFromPem(injectedPem), 'injected');
 		} catch (error) {
 			// never log the material itself — only the parse failure; latch so this thread cannot
 			// fall through to a mismatched tier
@@ -272,7 +282,7 @@ export function start(options?: { provider?: string }): void {
 		// workers also serve `get_key` (replication operation requests dispatch on worker threads),
 		// so the key store must be populated here too — same as #505's worker-side cache()
 		registerCustodyKeysInKeyStore(fileKeys);
-		activate(fileKeys);
+		activate(fileKeys, 'file');
 		return;
 	}
 	if (hasFileKeys()) {
