@@ -6,20 +6,22 @@ const answer = (message, statusCode) => Object.assign(new Error(message), status
 describe('secretsKeyRefusal', () => {
 	it('reads a leader without a file-tier key as having none', () => {
 		assert.strictEqual(secretsKeyRefusal(answer('ClientError: Key not found', 400)), 'absent');
-		assert.strictEqual(secretsKeyRefusal(answer('Key not found')), 'absent');
+		assert.strictEqual(secretsKeyRefusal(answer('Key not found', 400)), 'absent');
 	});
 
 	it('reads the node-identity refusal as a refusal, from a current leader and an earlier one', () => {
 		const refusal = 'This key is restricted to node-identity requests';
 		assert.strictEqual(secretsKeyRefusal(answer(`ClientError: ${refusal}`, 403)), 'restricted');
 		assert.strictEqual(secretsKeyRefusal(answer(`ClientError: ${refusal}`, 400)), 'restricted');
-		assert.strictEqual(secretsKeyRefusal(refusal), 'restricted');
 	});
 
 	for (const failure of [
 		answer('ClientError: Key not found', 503),
 		answer('This key is restricted to node-identity requests', 502),
 		answer('Key not found', 404),
+		answer('ClientError: Key not found', 403),
+		answer('Key not found'),
+		answer('This key is restricted to node-identity requests'),
 		answer('Key not found', 429),
 		answer('Connection closed Key not found 1011'),
 		answer('TLS client key not found'),

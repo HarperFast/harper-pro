@@ -250,6 +250,18 @@ describe('keyCustody component', () => {
 		assert.equal(readFileSync(heldPath, 'utf8'), held);
 	});
 
+	it('stops when the file name cannot be read, and replaces a file that is not a key', () => {
+		const incoming = makePem();
+		const name = fileModule.privateKeyFileNameFor(fileModule.kidOfPrivateKeyPem(incoming));
+		mkdirSync(join(baseDir, 'keys', name), { recursive: true });
+		assert.throws(() => fileModule.persistActiveKeyFile(incoming), /EISDIR/);
+		rmSync(join(baseDir, 'keys', name), { recursive: true });
+
+		writeFileSync(join(baseDir, 'keys', name), 'a key file cut short', { mode: 0o600 });
+		fileModule.persistActiveKeyFile(incoming);
+		assert.equal(readFileSync(join(baseDir, 'keys', name), 'utf8'), incoming);
+	});
+
 	it('does not activate when the key the disk makes active is not the expected one', () => {
 		const kid = fileModule.persistActiveKeyFile(makePem());
 		assert.equal(custodyModule.activateFileCustodyFromDisk(fileModule.kidOfPrivateKeyPem(makePem())), false);

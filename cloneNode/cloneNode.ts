@@ -884,7 +884,7 @@ async function monitorSync(
 async function refreshClonedWorkers(): Promise<boolean> {
 	log('Restarting workers to load the cloned keys and replicated secrets');
 	const { restartWorkers, isProcessShuttingDown } = await import('../core/server/threads/manageThreads.js');
-	// A shutdown that begins between two replacements ends the restart early with nothing to report.
+	// A shutdown that begins between two replacements ends the restart early, with counters that read as success.
 	const failure =
 		(await refreshServingWorkers((types) => restartWorkers(types))) ??
 		(isProcessShuttingDown() ? 'the process is shutting down' : undefined);

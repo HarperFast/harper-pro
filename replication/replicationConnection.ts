@@ -6665,7 +6665,9 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// a base copy holds every table from its start: the route's history is whole again, so the
 						// mark rides this update, after the copied rows are durable
 						copyPassForSeq.seqDurableAtCopyStart = true;
-						receivedVersion.release(copyPassForSeq);
+						// the flush was awaited: this socket or this pass may have been replaced meanwhile
+						if (!connectionSuperseded() && copyPassForSeq.passId === copyWatermark.currentPass)
+							receivedVersion.release(copyPassForSeq);
 						tryRestoreCopyPass(copyPassForSeq, event);
 					}
 					if (hasFloors) {
@@ -12680,7 +12682,8 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							lastDurableSequenceId >= currentCopyPass.startTime
 						) {
 							currentCopyPass.seqDurableAtCopyStart = true;
-							receivedVersion.release(currentCopyPass);
+							if (!connectionSuperseded() && copyFramePass === copyWatermark.currentPass)
+								receivedVersion.release(currentCopyPass);
 							tryRestoreCopyPass(currentCopyPass, endTxnEvent);
 						}
 					}

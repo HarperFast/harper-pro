@@ -181,12 +181,20 @@ suite('A joining node receives secrets and keys on every worker', { timeout: 900
 			pollMs: 100,
 			description: 'the clone to join the leader',
 		});
-		await waitForCondition(async () => (await readLog(clone)).includes('delaying first base-copy commit'), {
-			timeoutMs: 60_000,
-			pollMs: 100,
-			description: "the clone's copy of the system database to reach its held commit",
-		});
-		const copyCommitHeldAt = Date.now();
+		// The hold's own log line dates its start, so a slow sighting of it cannot shorten what is measured.
+		let copyCommitHeldAt;
+		await waitForCondition(
+			async () => {
+				const held = /^(\S+Z) .*delaying first base-copy commit/m.exec(await readLog(clone));
+				copyCommitHeldAt = held && Date.parse(held[1]);
+				return Number.isFinite(copyCommitHeldAt);
+			},
+			{
+				timeoutMs: 60_000,
+				pollMs: 100,
+				description: "the clone's copy of the system database to reach its held commit",
+			}
+		);
 		const early = await probe(clone, basic(clone));
 		assert.equal(early.status, 200, JSON.stringify(early.body));
 		assert.equal(
@@ -201,9 +209,10 @@ suite('A joining node receives secrets and keys on every worker', { timeout: 900
 			description: 'the clone to become Available',
 		});
 
+		const availableAfterMs = Date.now() - copyCommitHeldAt;
 		assert.ok(
-			Date.now() - copyCommitHeldAt >= COPY_COMMIT_HOLD_MS - 5_000,
-			`the clone reported Available ${Date.now() - copyCommitHeldAt}ms into a ${COPY_COMMIT_HOLD_MS}ms hold on its system copy's commit`
+			availableAfterMs >= COPY_COMMIT_HOLD_MS,
+			`the clone reported Available ${availableAfterMs}ms into a ${COPY_COMMIT_HOLD_MS}ms hold on its system copy's commit`
 		);
 
 		// From here on nothing restarts the clone or its worker.

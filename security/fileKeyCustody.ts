@@ -169,11 +169,17 @@ export function persistActiveKeyFile(privateKeyPem: string): string {
 	mkdirSync(dir, { recursive: true });
 	const file = privateKeyFileNameFor(kid);
 	// The name carries 8 hex digits of the fingerprint, so another key can already hold it.
+	let heldPem: string | undefined;
+	try {
+		heldPem = readFileSync(join(dir, file), 'utf8');
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+	}
 	let held: string | undefined;
 	try {
-		held = kidOfPrivateKeyPem(readFileSync(join(dir, file), 'utf8'));
+		if (heldPem !== undefined) held = kidOfPrivateKeyPem(heldPem);
 	} catch {
-		// missing or unreadable: replaced
+		// not a key: no node can be using it, so it is replaced
 	}
 	if (held !== undefined && held !== kid) throw new Error(`env-secrets key file ${file} holds a different key`);
 	let newest = 0;
