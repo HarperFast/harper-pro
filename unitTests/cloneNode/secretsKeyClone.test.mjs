@@ -24,6 +24,18 @@ describe('secretsKeyRefusal', () => {
 		assert.strictEqual(secretsKeyRefusal(new Error('Connection closed Key not found 1011')), undefined);
 	});
 
+	it("does not take another error that quotes a refusal for the leader's answer", () => {
+		for (const failure of [
+			new Error('Leader request failed: 401 Unauthorized: API key not found'),
+			new Error('Leader request failed: 429 Too Many Requests: Key not found'),
+			new Error('Leader request failed: 404 Not Found: route key not found'),
+			new Error('TLS client key not found'),
+			Object.assign(new Error('Key not found'), { statusCode: 404 }),
+		]) {
+			assert.strictEqual(secretsKeyRefusal(failure), undefined, failure.message);
+		}
+	});
+
 	for (const failure of [
 		new Error('get_key to the leader did not answer within 120000ms'),
 		new Error('connect ECONNREFUSED 127.0.0.1:9933'),

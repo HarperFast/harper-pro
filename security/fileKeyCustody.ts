@@ -168,6 +168,14 @@ export function persistActiveKeyFile(privateKeyPem: string): string {
 	const dir = keysDir();
 	mkdirSync(dir, { recursive: true });
 	const file = privateKeyFileNameFor(kid);
+	// The name carries 8 hex digits of the fingerprint, so another key can already hold it.
+	let held: string | undefined;
+	try {
+		held = kidOfPrivateKeyPem(readFileSync(join(dir, file), 'utf8'));
+	} catch {
+		// missing or unreadable: replaced
+	}
+	if (held !== undefined && held !== kid) throw new Error(`env-secrets key file ${file} holds a different key`);
 	let newest = 0;
 	for (const other of privateKeyFiles(dir)) {
 		if (other !== file) newest = Math.max(newest, statSync(join(dir, other)).mtimeMs);

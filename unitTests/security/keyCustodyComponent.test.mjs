@@ -9,7 +9,7 @@
  *  - regression (core owns get_secrets_public_key): Pro startup never registers that operation.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readdirSync, utimesSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readdirSync, readFileSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { generateKeyPairSync } from 'node:crypto';
@@ -238,6 +238,16 @@ describe('keyCustody component', () => {
 		}).privateKey;
 		assert.throws(() => fileModule.persistActiveKeyFile(ecPem), /RSA private key/);
 		assert.deepEqual(readdirSync(join(baseDir, 'keys')), []);
+	});
+
+	it('does not replace a different key that already holds the file name', () => {
+		const held = makePem();
+		const incoming = makePem();
+		mkdirSync(join(baseDir, 'keys'), { recursive: true });
+		const heldPath = join(baseDir, 'keys', fileModule.privateKeyFileNameFor(fileModule.kidOfPrivateKeyPem(incoming)));
+		writeFileSync(heldPath, held, { mode: 0o600 });
+		assert.throws(() => fileModule.persistActiveKeyFile(incoming), /holds a different key/);
+		assert.equal(readFileSync(heldPath, 'utf8'), held);
 	});
 
 	it('does not activate when the key the disk makes active is not the expected one', () => {
