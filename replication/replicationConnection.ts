@@ -4173,19 +4173,26 @@ export function copyPassAwaitingDurableStart(pass: CopyPassState | undefined, se
  */
 export function createReceivedVersionHold(publish: (version: number) => void) {
 	let held = 0;
+	let heldFor: CopyPassState | undefined;
 	return {
 		note(version: number, pass: CopyPassState | undefined, projectionCopy: boolean) {
-			if (!projectionCopy && copyPassAwaitingDurableStart(pass, version)) held = Math.max(held, version);
-			else publish(version);
+			if (projectionCopy || !copyPassAwaitingDurableStart(pass, version)) return publish(version);
+			// a new pass must not publish what the pass it replaced was holding
+			held = heldFor === pass ? Math.max(held, version) : version;
+			heldFor = pass;
 		},
-		release() {
+		/** `pass` is now durable at its start. A commit of a pass since replaced releases nothing. */
+		release(pass: CopyPassState) {
+			if (heldFor !== pass) return;
 			const version = held;
 			held = 0;
-			if (version > 0) publish(version);
+			heldFor = undefined;
+			publish(version);
 		},
-		/** A new pass must not publish what the pass it replaced was holding. */
+		/** A copy pass is starting: a late commit of the pass it replaces must publish nothing. */
 		drop() {
 			held = 0;
+			heldFor = undefined;
 		},
 	};
 }
@@ -6658,7 +6665,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// a base copy holds every table from its start: the route's history is whole again, so the
 						// mark rides this update, after the copied rows are durable
 						copyPassForSeq.seqDurableAtCopyStart = true;
-						receivedVersion.release();
+						receivedVersion.release(copyPassForSeq);
 						tryRestoreCopyPass(copyPassForSeq, event);
 					}
 					if (hasFloors) {
@@ -12673,7 +12680,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							lastDurableSequenceId >= currentCopyPass.startTime
 						) {
 							currentCopyPass.seqDurableAtCopyStart = true;
-							receivedVersion.release();
+							receivedVersion.release(currentCopyPass);
 							tryRestoreCopyPass(currentCopyPass, endTxnEvent);
 						}
 					}

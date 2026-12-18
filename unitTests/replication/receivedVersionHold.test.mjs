@@ -32,9 +32,9 @@ describe('the received-version watermark during a base copy', () => {
 		hold.note(1005, copying, false);
 		assert.deepEqual(published, []);
 		copying.seqDurableAtCopyStart = true;
-		hold.release();
+		hold.release(copying);
 		assert.deepEqual(published, [1005]);
-		hold.release();
+		hold.release(copying);
 		assert.deepEqual(published, [1005], 'released once');
 	});
 
@@ -52,10 +52,27 @@ describe('the received-version watermark during a base copy', () => {
 		assert.deepEqual(published, [1000]);
 	});
 
-	it('does not publish for a new pass what the pass it replaced was holding', () => {
-		hold.note(1000, pass(), false);
+	it('a late commit of a replaced pass releases nothing the new pass is holding', () => {
+		const replaced = pass({ passId: 1 });
+		const current = pass({ passId: 2, startTime: 2000 });
+		hold.note(1000, replaced, false);
+		hold.note(2000, current, false);
+		hold.release(replaced);
+		assert.deepEqual(published, []);
+		hold.release(current);
+		assert.deepEqual(published, [2000], 'and the replaced pass never published what it held');
+	});
+
+	it('a late commit of a replaced pass publishes nothing once the new pass has started', () => {
+		const replaced = pass();
+		hold.note(1000, replaced, false);
 		hold.drop();
-		hold.release();
+		hold.release(replaced);
+		assert.deepEqual(published, []);
+	});
+
+	it('releases nothing for a pass that held nothing', () => {
+		hold.release(pass());
 		assert.deepEqual(published, []);
 	});
 
