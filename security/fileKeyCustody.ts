@@ -28,10 +28,10 @@ import {
 	rmSync,
 	statSync,
 	writeFileSync,
-	writeSync,
 } from 'node:fs';
 import { generateKeyPairSync, createPrivateKey, createPublicKey } from 'node:crypto';
 import { fingerprintOf } from '../core/utility/secretEnvelope.ts';
+import { fsyncDirectory } from '../core/utility/durableFile.ts';
 import { getPrivateKeys } from '../core/security/keys.js';
 import { getHdbBasePath } from '../core/utility/environment/environmentManager.js';
 import { LICENSE_KEY_DIR_NAME } from '../core/utility/hdbTerms.ts';
@@ -162,7 +162,8 @@ export function ensureFileKeys(): CustodyKeys {
  * the install's own key active again.
  */
 export function persistActiveKeyFile(privateKeyPem: string): string {
-	createPrivateKey(privateKeyPem);
+	const keyType = createPrivateKey(privateKeyPem).asymmetricKeyType;
+	if (keyType !== 'rsa') throw new Error(`an env-secrets key must be an RSA private key (got ${keyType})`);
 	const kid = kidOfPrivateKeyPem(privateKeyPem);
 	const dir = keysDir();
 	mkdirSync(dir, { recursive: true });
@@ -175,7 +176,7 @@ export function persistActiveKeyFile(privateKeyPem: string): string {
 	try {
 		const fd = openSync(pending, 'w', 0o600);
 		try {
-			writeSync(fd, privateKeyPem);
+			writeFileSync(fd, privateKeyPem);
 			const date = new Date(Math.max(Date.now(), newest + 1000));
 			futimesSync(fd, date, date);
 			fsyncSync(fd);
@@ -187,6 +188,7 @@ export function persistActiveKeyFile(privateKeyPem: string): string {
 		rmSync(pending, { force: true });
 		throw error;
 	}
+	fsyncDirectory(dir);
 	return kid;
 }
 

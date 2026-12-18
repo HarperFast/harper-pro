@@ -229,6 +229,25 @@ describe('keyCustody component', () => {
 		assert.deepEqual(readdirSync(join(baseDir, 'keys')), []);
 	});
 
+	it('refuses to persist a private key that is not RSA, and leaves nothing behind', () => {
+		mkdirSync(join(baseDir, 'keys'), { recursive: true });
+		const ecPem = generateKeyPairSync('ec', {
+			namedCurve: 'P-256',
+			publicKeyEncoding: { type: 'spki', format: 'pem' },
+			privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+		}).privateKey;
+		assert.throws(() => fileModule.persistActiveKeyFile(ecPem), /RSA private key/);
+		assert.deepEqual(readdirSync(join(baseDir, 'keys')), []);
+	});
+
+	it('does not activate when the key the disk makes active is not the expected one', () => {
+		const kid = fileModule.persistActiveKeyFile(makePem());
+		assert.equal(custodyModule.activateFileCustodyFromDisk(fileModule.kidOfPrivateKeyPem(makePem())), false);
+		assert.equal(core.getSecretCustody(), undefined);
+		assert.equal(custodyModule.activateFileCustodyFromDisk(kid), true);
+		assert.equal(core.getSecretCustody().getPublicKey().fingerprint, kid);
+	});
+
 	it('a refused selection is reported as disabled, and a key file does not enable it', () => {
 		custodyModule.startOnMainThread({ provider: 'vault' });
 		assert.equal(custodyModule.custodySource(), 'disabled');

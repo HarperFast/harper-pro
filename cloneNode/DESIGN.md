@@ -88,7 +88,8 @@ dates the cloned file past every other.
 `processEnv` secret in a final batch that commits after a replacement worker has loaded is missing there
 until a worker next starts. A clone that skips the sync monitor restarts its workers too, with the same gap
 for a copy still in flight. Job workers are not restarted. With `threads.count: 0` the components already
-loaded on the main thread keep the environment they loaded with.
+loaded on the main thread keep the environment they loaded with. A sync marker written with setup complete
+by a binary that could not fetch the key resumes without fetching it.
 
 **Where.** `cloneNode.ts` (`refreshClonedWorkers`, `monitorSync`, `cloneEnvSecretsKeys`), `workerRefresh.ts`
 (`refreshServingWorkers`), `secretsKeyClone.ts`. Tests: `unitTests/cloneNode/workerRefresh.test.mjs`,

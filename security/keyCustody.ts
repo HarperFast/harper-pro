@@ -211,12 +211,14 @@ export function startOnMainThread(options?: { provider?: string }): void {
  * on a clone over an existing install, with the key that install already had: then this registers
  * what the next start would, both keys with the cloned one active, so this thread and the workers
  * that load from disk agree on the key they encrypt with. Returns false for a refused selection
- * or an injected key, neither of which a file may replace.
+ * or an injected key, neither of which a file may replace, and when the key the disk makes active
+ * is not `expectedActiveKid`.
  */
-export function activateFileCustodyFromDisk(): boolean {
+export function activateFileCustodyFromDisk(expectedActiveKid?: string): boolean {
 	if (disabled || injected) return false;
 	const fileKeys = loadFileKeys();
 	if (!fileKeys) return false;
+	if (expectedActiveKid !== undefined && fileKeys.activeKid !== expectedActiveKid) return false;
 	registerCustodyKeysInKeyStore(fileKeys);
 	activate(fileKeys, 'file');
 	return true;

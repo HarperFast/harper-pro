@@ -1143,12 +1143,13 @@ async function cloneEnvSecretsKeys(): Promise<void> {
 		return;
 	}
 	if (typeof result?.message !== 'string') throw new Error('the leader answered get_key without a key');
-	persistActiveKeyFile(result.message);
+	const clonedKid = persistActiveKeyFile(result.message);
 	log('Cloned env-secrets key');
 	// Register the cloned key on this thread (core's deferred replay then heals any queued .env
 	// values here) and lift the clone gate. Worker threads load the key from disk when they start,
 	// so the ones already running keep what they started with until refreshClonedWorkers replaces them.
-	if (!activateFileCustodyFromDisk()) throw new Error('the cloned env-secrets key could not be loaded from disk');
+	if (!activateFileCustodyFromDisk(clonedKid))
+		throw new Error('the cloned env-secrets key could not be loaded from disk as the active key');
 	const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
 	setCloneBootstrapInProgress(false);
 	log('Registered env-secrets custody with the cloned key');
