@@ -4156,6 +4156,41 @@ type CopyPassState = {
 };
 
 /**
+ * Whether `pass` is a base copy whose rows are not yet durable at its start, so a sequence update at or past
+ * that start names rows still committing.
+ */
+export function copyPassAwaitingDurableStart(pass: CopyPassState | undefined, seqId: number): pass is CopyPassState {
+	return Boolean(
+		pass && !pass.restored && !pass.seqDurableAtCopyStart && pass.startTime > 0 && seqId >= pass.startTime
+	);
+}
+
+/**
+ * One connection's received-version watermark. Clone sync verification reads a watermark at the copy's start
+ * as "the copy is here", but the sequence update that carries it is decoded while the copied rows are still
+ * committing. So a version at or past an undurable pass's start is held, and published when the pass sets
+ * `seqDurableAtCopyStart`. A projection publishes no cursor and has no such commit, so it is never held.
+ */
+export function createReceivedVersionHold(publish: (version: number) => void) {
+	let held = 0;
+	return {
+		note(version: number, pass: CopyPassState | undefined, projectionCopy: boolean) {
+			if (!projectionCopy && copyPassAwaitingDurableStart(pass, version)) held = Math.max(held, version);
+			else publish(version);
+		},
+		release() {
+			const version = held;
+			held = 0;
+			if (version > 0) publish(version);
+		},
+		/** A new pass must not publish what the pass it replaced was holding. */
+		drop() {
+			held = 0;
+		},
+	};
+}
+
+/**
  * Restores `partialHistory: false` once a full base copy has both received `COPY_COMPLETE` and durably
  * reached `copyStartTime` in the current pass. Never sets `certifiedFrom`: base-copy rows are applied
  * without audit entries (`isCopyApply`), so `certifiedFrom` is earned only by a later floor-only resume.
@@ -6590,6 +6625,13 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		if (holedOrigins.size === 0 || pendingOriginFloors.size === 0) return;
 		for (const id of holedOrigins.keys()) pendingOriginFloors.drop(id);
 	}
+	const receivedVersion = createReceivedVersionHold((version) => {
+		replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
+			// ensure monotonicity
+			version,
+			replicationSharedStatus[RECEIVED_VERSION_POSITION]
+		);
+	});
 	function seqUpdateEndTxn(seqId: number, originFloors?: ReceivedOriginFloor[], releasePending = false): any {
 		if (projectionCopy)
 			return {
@@ -6599,14 +6641,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				onFailure: onFrameFailure,
 			};
 		const originCursors = takeDurableOriginCursors();
-		const copyPassForSeq =
-			currentCopyPass &&
-			!currentCopyPass.restored &&
-			!currentCopyPass.seqDurableAtCopyStart &&
-			currentCopyPass.startTime > 0 &&
-			seqId >= currentCopyPass.startTime
-				? currentCopyPass
-				: undefined;
+		const copyPassForSeq = copyPassAwaitingDurableStart(currentCopyPass, seqId) ? currentCopyPass : undefined;
 		if (copyPassForSeq) {
 			const hasFloors = Boolean(originFloors || (releasePending && pendingOriginFloors.size > 0));
 			const flushCopyOnCommit = copyApplyActive() && inCopyMode;
@@ -6623,6 +6658,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						// a base copy holds every table from its start: the route's history is whole again, so the
 						// mark rides this update, after the copied rows are durable
 						copyPassForSeq.seqDurableAtCopyStart = true;
+						receivedVersion.release();
 						tryRestoreCopyPass(copyPassForSeq, event);
 					}
 					if (hasFloors) {
@@ -9160,6 +9196,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						pendingCopyCursorRemovalNodeId = undefined;
 						clearTimeout(copyCursorRemovalRetryTimer);
 						copyCursorRemovalRetryTimer = undefined;
+						receivedVersion.drop();
 						currentCopyPass = {
 							passId: copyWatermark.currentPass,
 							startTime: data,
@@ -9340,11 +9377,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							)
 						);
 						getSharedStatus();
-						replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
-							// ensure monotonicity
-							lastSequenceIdReceived,
-							replicationSharedStatus[RECEIVED_VERSION_POSITION]
-						);
+						receivedVersion.note(lastSequenceIdReceived, currentCopyPass, projectionCopy);
 
 						replicationSharedStatus[RECEIVED_TIME_POSITION] = Date.now();
 						replicationSharedStatus[RECEIVING_STATUS_POSITION] = RECEIVING_STATUS_WAITING;
@@ -11933,11 +11966,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					// this is an empty txn ending, but need to record the timestamps
 					decoder.position++;
 					lastSequenceIdReceived = sequenceIdReceived = decoder.readFloat64();
-					replicationSharedStatus[RECEIVED_VERSION_POSITION] = Math.max(
-						// ensure monotonicity
-						lastSequenceIdReceived,
-						replicationSharedStatus[RECEIVED_VERSION_POSITION]
-					);
+					receivedVersion.note(lastSequenceIdReceived, currentCopyPass, projectionCopy);
 					replicationSharedStatus[RECEIVED_TIME_POSITION] = Date.now();
 					replicationSharedStatus[RECEIVING_STATUS_POSITION] = RECEIVING_STATUS_WAITING;
 					// Clamp: an empty sequence update carries no commit/blob-durability gate, so while any blob is
@@ -12644,6 +12673,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							lastDurableSequenceId >= currentCopyPass.startTime
 						) {
 							currentCopyPass.seqDurableAtCopyStart = true;
+							receivedVersion.release();
 							tryRestoreCopyPass(currentCopyPass, endTxnEvent);
 						}
 					}

@@ -37,7 +37,7 @@ import {
 	JWT_ENUM,
 	SYSTEM_TABLE_NAMES,
 } from '../core/utility/hdbTerms.ts';
-import { fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
+import { extractKeyMaterial, fetchJWTKeyWithRetry } from './jwtKeyClone.ts';
 import { ApplicationCloneError, cloneFilesystemOnlyApplications, streamsPackages } from './applicationClone.ts';
 import { postToLeader, readPackageResponse, type LeaderHTTPTarget } from './leaderHTTP.ts';
 import { LEADER_PACKAGE_DEADLINE_MS, LEADER_REQUEST_DEADLINE_MS, requestLeader } from './leaderRequest.ts';
@@ -1123,9 +1123,17 @@ async function cloneEnvSecretsKeys(): Promise<void> {
 		);
 		return;
 	}
+	if (!usingCertAuth) {
+		// The gate stays latched, as it does for a refusal below.
+		log(
+			'A leader serves its env-secrets key only to a node it verified by certificate, so this clone has none: ' +
+				'clone with certificate authentication, or provide the key to this node'
+		);
+		return;
+	}
 	// dynamic import: keep module-load side effects (rootPath resolution) out of the install path
 	const { ACTIVE_CUSTODY_KEY_NAME, persistActiveKeyFile } = await import('../security/fileKeyCustody.js');
-	let result: Record<string, any>;
+	let result: unknown;
 	try {
 		result = await leaderRequest({ operation: 'get_key', name: ACTIVE_CUSTODY_KEY_NAME });
 	} catch (err) {
@@ -1136,14 +1144,15 @@ async function cloneEnvSecretsKeys(): Promise<void> {
 		if (refusal === 'absent') log('Leader has no env-secrets key to clone');
 		else
 			log(
-				`Leader did not serve its env-secrets key: ${err} (custody keys are served to node-identity requests only; ` +
-					'credential/token-auth clones cannot fetch them — use certificate auth or provision the key)',
+				`Leader did not serve its env-secrets key: ${err} (a leader from before it served that key to ` +
+					'certificate-verified nodes refuses every request for it: upgrade the leader, or provide the key to this node)',
 				'error'
 			);
 		return;
 	}
-	if (typeof result?.message !== 'string') throw new Error('the leader answered get_key without a key');
-	const clonedKid = persistActiveKeyFile(result.message);
+	const privateKeyPem = extractKeyMaterial(result);
+	if (!privateKeyPem) throw new Error('the leader answered get_key without a key');
+	const clonedKid = persistActiveKeyFile(privateKeyPem);
 	log('Cloned env-secrets key');
 	// Register the cloned key on this thread (core's deferred replay then heals any queued .env
 	// values here) and lift the clone gate. Worker threads load the key from disk when they start,
