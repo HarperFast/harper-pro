@@ -16,16 +16,21 @@
  */
 import { join } from 'node:path';
 import {
+	closeSync,
 	existsSync,
+	fsyncSync,
+	futimesSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	renameSync,
+	rmSync,
 	statSync,
-	utimesSync,
 	writeFileSync,
+	writeSync,
 } from 'node:fs';
-import { generateKeyPairSync, createPublicKey } from 'node:crypto';
+import { generateKeyPairSync, createPrivateKey, createPublicKey } from 'node:crypto';
 import { fingerprintOf } from '../core/utility/secretEnvelope.ts';
 import { getPrivateKeys } from '../core/security/keys.js';
 import { getHdbBasePath } from '../core/utility/environment/environmentManager.js';
@@ -51,8 +56,8 @@ const PUBLIC_SUFFIX = '.public.pem';
 export const ACTIVE_CUSTODY_KEY_NAME = 'envSecrets.private.pem';
 
 /**
- * True for key-store names holding cluster secret-custody private keys. `get_key` refuses to
- * serve these to anything but internal / node-identity (`bypass_auth`) requests (#166).
+ * True for key-store names holding cluster secret-custody private keys. `get_key` serves these
+ * only to a peer node verified by certificate (#166).
  */
 export function isCustodyKeyName(name: string): boolean {
 	return name.startsWith(FILE_PREFIX) && name.endsWith(PRIVATE_SUFFIX);
@@ -150,12 +155,14 @@ export function ensureFileKeys(): CustodyKeys {
 }
 
 /**
- * Persist a key received from the cluster as the active one. `loadFileKeys` takes the newest file as
- * active, so the file is dated past every key already here: beside an install's own key, an
- * older or equal date would leave this node sealing secrets to a key no peer holds. Written
- * whole or not at all, since a truncated key file blocks the next start.
+ * Persist a private key received from the cluster as the active one. `loadFileKeys` takes the newest
+ * file as active, so the file is dated past every key already here: beside an install's own key, an
+ * older or equal date would leave this node sealing secrets to a key no peer holds. Renamed into
+ * place after an fsync, since a truncated key file is skipped at the next start, which would make
+ * the install's own key active again.
  */
 export function persistActiveKeyFile(privateKeyPem: string): string {
+	createPrivateKey(privateKeyPem);
 	const kid = kidOfPrivateKeyPem(privateKeyPem);
 	const dir = keysDir();
 	mkdirSync(dir, { recursive: true });
@@ -165,10 +172,21 @@ export function persistActiveKeyFile(privateKeyPem: string): string {
 		if (other !== file) newest = Math.max(newest, statSync(join(dir, other)).mtimeMs);
 	}
 	const pending = join(dir, `.${file}.${process.pid}.pending`);
-	writeFileSync(pending, privateKeyPem, { mode: 0o600 });
-	const date = new Date(Math.max(Date.now(), newest + 1000));
-	utimesSync(pending, date, date);
-	renameSync(pending, join(dir, file));
+	try {
+		const fd = openSync(pending, 'w', 0o600);
+		try {
+			writeSync(fd, privateKeyPem);
+			const date = new Date(Math.max(Date.now(), newest + 1000));
+			futimesSync(fd, date, date);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(pending, join(dir, file));
+	} catch (error) {
+		rmSync(pending, { force: true });
+		throw error;
+	}
 	return kid;
 }
 

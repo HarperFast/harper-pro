@@ -8921,12 +8921,11 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 						break;
 					case OPERATION_RESPONSE: {
 						const pending = awaitingResponse.get(data.requestId);
-						logger.debug?.(
-							'Received completed operation request',
-							remoteNodeName,
-							// which operation an unmatched answer belongs to is unknown, so none of it is logged
-							pending ? redactOperationResponseForLog(pending.operation, data) : { requestId: data.requestId }
-						);
+						// An answer does not name its operation, and a `get_key` answer is a private key.
+						logger.debug?.('Received completed operation request', remoteNodeName, {
+							requestId: data.requestId,
+							error: data.error,
+						});
 						if (!pending) break;
 						if (data.error) pending.reject(operationAnswerError(data));
 						else pending.resolve(data);
@@ -14747,7 +14746,6 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					}, timeoutMs).unref()
 				: undefined;
 			awaitingResponse.set(requestId, {
-				operation: operation.operation,
 				resolve(result) {
 					clearTimeout(timer);
 					resolve(result);

@@ -223,6 +223,12 @@ describe('keyCustody component', () => {
 		);
 	});
 
+	it('refuses to persist a public key as the cluster key, and leaves nothing behind', () => {
+		mkdirSync(join(baseDir, 'keys'), { recursive: true });
+		assert.throws(() => fileModule.persistActiveKeyFile(fileModule.publicPemOf(makePem())));
+		assert.deepEqual(readdirSync(join(baseDir, 'keys')), []);
+	});
+
 	it('a refused selection is reported as disabled, and a key file does not enable it', () => {
 		custodyModule.startOnMainThread({ provider: 'vault' });
 		assert.equal(custodyModule.custodySource(), 'disabled');

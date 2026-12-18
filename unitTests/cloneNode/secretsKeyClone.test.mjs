@@ -21,6 +21,7 @@ describe('secretsKeyRefusal', () => {
 		);
 		const relayed = Object.assign(new Error('This key is restricted to node-identity requests'), { statusCode: 502 });
 		assert.strictEqual(secretsKeyRefusal(relayed), undefined);
+		assert.strictEqual(secretsKeyRefusal(new Error('Connection closed Key not found 1011')), undefined);
 	});
 
 	for (const failure of [

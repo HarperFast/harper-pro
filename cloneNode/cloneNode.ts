@@ -755,7 +755,7 @@ async function monitorSync(
 		try {
 			await setStatus({ id: 'availability', status: 'Available' });
 		} catch (err) {
-			// As on the monitored path: marked cloned without it, no later start would publish it.
+			// Marked cloned without it, no later start would publish it.
 			log(`Failed to set availability status to Available: ${err}; not marking node as cloned`, 'error');
 			return 'failed';
 		}
@@ -1145,12 +1145,12 @@ async function cloneEnvSecretsKeys(): Promise<void> {
 	if (typeof result?.message !== 'string') throw new Error('the leader answered get_key without a key');
 	persistActiveKeyFile(result.message);
 	log('Cloned env-secrets key');
-	// Lift the clone gate and register the cloned key on this thread (core's deferred replay then
-	// heals any queued .env values here). Worker threads load the key from disk when they start,
+	// Register the cloned key on this thread (core's deferred replay then heals any queued .env
+	// values here) and lift the clone gate. Worker threads load the key from disk when they start,
 	// so the ones already running keep what they started with until refreshClonedWorkers replaces them.
+	if (!activateFileCustodyFromDisk()) throw new Error('the cloned env-secrets key could not be loaded from disk');
 	const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
 	setCloneBootstrapInProgress(false);
-	if (!activateFileCustodyFromDisk()) throw new Error('the cloned env-secrets key could not be loaded from disk');
 	log('Registered env-secrets custody with the cloned key');
 }
 

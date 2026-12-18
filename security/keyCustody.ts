@@ -132,7 +132,7 @@ function activate(custodyKeys: CustodyKeys, tier: 'file' | 'injected'): void {
 	injected = tier === 'injected';
 }
 
-/** Where this process's secrets key came from: `disabled` after a refused selection, undefined while none is held. */
+/** `disabled` after a refused selection, undefined while no key is held. */
 export function custodySource(): 'file' | 'injected' | 'disabled' | undefined {
 	if (disabled) return 'disabled';
 	if (!activated) return undefined;
