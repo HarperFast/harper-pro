@@ -880,8 +880,11 @@ async function monitorSync(
 /** Returns false, having logged why, when a worker that started before key setup and sync may still be serving. */
 async function refreshClonedWorkers(): Promise<boolean> {
 	log('Restarting workers to load the cloned keys and replicated secrets');
-	const { restartWorkers } = await import('../core/server/threads/manageThreads.js');
-	const failure = await refreshServingWorkers((types) => restartWorkers(types));
+	const { restartWorkers, isProcessShuttingDown } = await import('../core/server/threads/manageThreads.js');
+	// A shutdown that begins between two replacements ends the restart early with nothing to report.
+	const failure =
+		(await refreshServingWorkers((types) => restartWorkers(types))) ??
+		(isProcessShuttingDown() ? 'the process is shutting down' : undefined);
 	if (failure === undefined) return true;
 	log(
 		`Could not restart workers onto the cloned keys and secrets (${failure}); leaving availability Unavailable and not marking node as cloned`,
@@ -1105,15 +1108,20 @@ async function cloneJWTKeys(): Promise<void> {
  * itself fails.
  */
 async function cloneEnvSecretsKeys(): Promise<void> {
-	const { isInjectedCustodyActive, activateFileCustodyFromDisk } = await import('../security/keyCustody.js');
-	if (isInjectedCustodyActive()) {
-		// A key file beside injected material makes the next start refuse to choose between them.
-		log('This node was given its secrets key; not cloning one from the leader');
+	const { custodySource, activateFileCustodyFromDisk } = await import('../security/keyCustody.js');
+	const source = custodySource();
+	if (source === 'injected' || source === 'disabled') {
+		// A key file beside injected material makes the next start refuse to choose between them,
+		// and a refused selection would not load one.
+		log(
+			source === 'injected'
+				? 'This node was given its secrets key; not cloning one from the leader'
+				: 'Secret custody is disabled on this node; not cloning a secrets key from the leader'
+		);
 		return;
 	}
 	// dynamic import: keep module-load side effects (rootPath resolution) out of the install path
-	const { ACTIVE_CUSTODY_KEY_NAME, privateKeyFileNameFor, kidOfPrivateKeyPem } =
-		await import('../security/fileKeyCustody.js');
+	const { ACTIVE_CUSTODY_KEY_NAME, persistActiveKeyFile } = await import('../security/fileKeyCustody.js');
 	let result: Record<string, any>;
 	try {
 		result = await leaderRequest({ operation: 'get_key', name: ACTIVE_CUSTODY_KEY_NAME });
@@ -1131,18 +1139,16 @@ async function cloneEnvSecretsKeys(): Promise<void> {
 			);
 		return;
 	}
-	if (!result?.message) return;
-	const kid = kidOfPrivateKeyPem(result.message);
-	// the keys dir usually exists by now (boot creates it), but a fresh clone must not depend on that
-	mkdirSync(join(rootPath, LICENSE_KEY_DIR_NAME), { recursive: true });
-	writeFileSync(join(rootPath, LICENSE_KEY_DIR_NAME, privateKeyFileNameFor(kid)), result.message, { mode: 0o600 });
+	if (typeof result?.message !== 'string') throw new Error('the leader answered get_key without a key');
+	persistActiveKeyFile(result.message);
 	log('Cloned env-secrets key');
 	// Lift the clone gate and register the cloned key on this thread (core's deferred replay then
 	// heals any queued .env values here). Worker threads load the key from disk when they start,
 	// so the ones already running keep what they started with until refreshClonedWorkers replaces them.
 	const { setCloneBootstrapInProgress } = await import('../security/custodyState.js');
 	setCloneBootstrapInProgress(false);
-	if (activateFileCustodyFromDisk()) log('Registered env-secrets custody with the cloned key');
+	if (!activateFileCustodyFromDisk()) throw new Error('the cloned env-secrets key could not be loaded from disk');
+	log('Registered env-secrets custody with the cloned key');
 }
 
 /**

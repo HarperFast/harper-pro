@@ -14,6 +14,15 @@ describe('secretsKeyRefusal', () => {
 		assert.strictEqual(secretsKeyRefusal(refusal), 'restricted');
 	});
 
+	it("does not take a server error that quotes a refusal for the leader's answer", () => {
+		assert.strictEqual(
+			secretsKeyRefusal(new Error('Leader request failed: 503 Service Unavailable: Key not found')),
+			undefined
+		);
+		const relayed = Object.assign(new Error('This key is restricted to node-identity requests'), { statusCode: 502 });
+		assert.strictEqual(secretsKeyRefusal(relayed), undefined);
+	});
+
 	for (const failure of [
 		new Error('get_key to the leader did not answer within 120000ms'),
 		new Error('connect ECONNREFUSED 127.0.0.1:9933'),

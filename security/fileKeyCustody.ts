@@ -15,7 +15,16 @@
  * this repo's #505 `envSecretCrypto.ts`) so core and Pro share one wire format.
  */
 import { join } from 'node:path';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from 'node:fs';
 import { generateKeyPairSync, createPublicKey } from 'node:crypto';
 import { fingerprintOf } from '../core/utility/secretEnvelope.ts';
 import { getPrivateKeys } from '../core/security/keys.js';
@@ -138,6 +147,29 @@ export function ensureFileKeys(): CustodyKeys {
 	writeFileSync(join(dir, privateKeyFileNameFor(kid)), privateKey, { mode: 0o600 });
 	writeFileSync(join(dir, `${FILE_PREFIX}${kid.slice(0, 8)}${PUBLIC_SUFFIX}`), publicKey, { mode: 0o644 });
 	return { keys: new Map([[kid, privateKey as string]]), activeKid: kid };
+}
+
+/**
+ * Persist a key received from the cluster as the active one. `loadFileKeys` takes the newest file as
+ * active, so the file is dated past every key already here: beside an install's own key, an
+ * older or equal date would leave this node sealing secrets to a key no peer holds. Written
+ * whole or not at all, since a truncated key file blocks the next start.
+ */
+export function persistActiveKeyFile(privateKeyPem: string): string {
+	const kid = kidOfPrivateKeyPem(privateKeyPem);
+	const dir = keysDir();
+	mkdirSync(dir, { recursive: true });
+	const file = privateKeyFileNameFor(kid);
+	let newest = 0;
+	for (const other of privateKeyFiles(dir)) {
+		if (other !== file) newest = Math.max(newest, statSync(join(dir, other)).mtimeMs);
+	}
+	const pending = join(dir, `.${file}.${process.pid}.pending`);
+	writeFileSync(pending, privateKeyPem, { mode: 0o600 });
+	const date = new Date(Math.max(Date.now(), newest + 1000));
+	utimesSync(pending, date, date);
+	renameSync(pending, join(dir, file));
+	return kid;
 }
 
 /**

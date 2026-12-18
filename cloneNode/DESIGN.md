@@ -64,8 +64,8 @@ came from an older binary: setup replays, and a shard only in its config file is
 
 **Invariant.** A clone that monitors its sync publishes `Available` only after `refreshClonedWorkers` has
 replaced its HTTP and replication workers, which happens after key setup and after the system database has
-synchronized. A restart that is declined, reports nothing, keeps a worker on its old thread or leaves a
-replacement unstarted fails the clone: the node stays Unavailable and uncloned. The next start skips the setup
+synchronized. A restart that is declined, reports nothing, keeps a worker on its old thread, leaves a
+replacement unstarted or is cut short by shutdown fails the clone: the node stays Unavailable and uncloned. The next start skips the setup
 it completed, monitors the sync again and retries the restart.
 
 **Why.** A worker takes three things only when it starts: its JWT key cache
@@ -81,7 +81,8 @@ clone continue; a transfer that fails any other way stops it (`secretsKeyRefusal
 cloned without the key generates its own at its next start. A node whose key was injected fetches none: a
 key file beside injected material disables custody at the next start. On a clone over an install that has
 a key, the main thread reloads from disk (`activateFileCustodyFromDisk`), so it and the new workers hold
-both keys and encrypt with the cloned one.
+both keys and encrypt with the cloned one: the newest key file is the active one, so `persistActiveKeyFile`
+dates the cloned file past every other.
 
 **Limits.** The sync monitor's watermark says the last copy frame arrived, not that it committed, so a
 `processEnv` secret in a final batch that commits after a replacement worker has loaded is missing there

@@ -132,9 +132,11 @@ function activate(custodyKeys: CustodyKeys, tier: 'file' | 'injected'): void {
 	injected = tier === 'injected';
 }
 
-/** Whether this process holds its secrets key from the platform, which a key file on disk would contradict at the next start. */
-export function isInjectedCustodyActive(): boolean {
-	return injected;
+/** Where this process's secrets key came from: `disabled` after a refused selection, undefined while none is held. */
+export function custodySource(): 'file' | 'injected' | 'disabled' | undefined {
+	if (disabled) return 'disabled';
+	if (!activated) return undefined;
+	return injected ? 'injected' : 'file';
 }
 
 // Custody stays off — latched in-process (single-thread mode runs start() in the same process,
