@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797666812876,
+  "lastUpdate": 1797666815744,
   "repoUrl": "https://github.com/HarperFast/harper-pro",
   "entries": {
     "YCSB Cluster Throughput": [
@@ -21711,6 +21711,73 @@ window.BENCHMARK_DATA = {
           {
             "name": "E insert p99 — short ranges",
             "value": 50.42,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kris Zyp",
+            "username": "kriszyp",
+            "email": "kriszyp@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "dfd664cb2b191dfa1071d9dff85e7663abe1a2e3",
+          "message": "Fix the powerLossOwnOriginRecovery same-boot restart flake by checking data's recovery decisions, not any held report (#1545)\n\n* Check the same-boot restart's own-origin asks for data at the decision, not by any held report\n\npowerLossOwnOriginRecovery's same-boot restart subtest failed on main (run\n49321784047, one leg) with \"A asked a peer for its own writes after a process\nrestart\". Recovery epochs are per database, system included, and the test only\nawaits data's recovery before the crash. When B's system socket is still in\nreconnect backoff, B never reports for system, so the continued system epoch\nrightly asks B again after the restart (DESIGN 39), and the shared `held`\nmarker fired.\n\nThe marker was also the wrong observation point: it is written only after a\npeer's whole pass settles, and the subtest never bounds C's pass, so its\nabsence could not prove that A did not ask. A test-only hook now records each\npeer's ask/no-ask at the recoveryRangeFor call. The subtest waits, bounded, for\nboth peers' data decisions and requires \"no\". The sync-failure subtest requires\n\"yes\" from both as a positive control. The hook is gated by the existing\nHARPER_TEST_HOLD_OWN_ORIGIN_REPORT_DIR, so production behavior does not change.\n\nDispatch-Task: main-red-kriszyp_harper-pro_1649369ed_f0efc59e\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Publish own-origin recovery decisions as empty files named by the decision\n\nThe decision stamp was written as a payload after the file was created or\ntruncated, so the test's poll could read an empty value. Each decision is now\nan empty `asked-<database>/<peer>.yes|.no` file created with `wx`, so a reader\nneeds only readdir and a `yes` from any thread wins. The per-database directory\nalso removes the database/peer name aliasing. The same-boot subtest releases\nany report it parked, and the hold log line names its database.\n\nDispatch-Task: main-red-kriszyp_harper-pro_1649369ed_f0efc59e\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Wait for data's own parked report, and encode the test markers' names\n\n`held` is written for every database, so the lock subtests could start their\n\"rows back, report not yet durable\" checks on a parked system report while\ndata's rows were still in flight. The hold also writes held-<database>, and\nboth subtests wait on held-data. Decision markers move under\nasked/<database>/ with both name segments percent-encoded, and every\ncrashAndRestartA registers its release as soon as it creates the hold\ndirectory, so a parked report settles even when the restart's mesh wait fails.\n\nDispatch-Task: main-red-kriszyp_harper-pro_1649369ed_f0efc59e\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Park an own-origin report even when its hold marker cannot be written\n\nA failed marker write used to reject the hold, so the report went straight to\nretry while a held-<database> written just before it already satisfied the\ntest's wait. The marker writes now only log on failure, and the report still\nparks until release. The test encodes held-<DB> the way the writer does.\n\nDispatch-Task: main-red-kriszyp_harper-pro_1649369ed_f0efc59e\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T12:57:14Z",
+          "url": "https://github.com/HarperFast/harper-pro/commit/dfd664cb2b191dfa1071d9dff85e7663abe1a2e3"
+        },
+        "date": 1797666815654,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "C read p99 — read only",
+            "value": 7.39,
+            "unit": "ms"
+          },
+          {
+            "name": "B read p99 — read mostly",
+            "value": 10.67,
+            "unit": "ms"
+          },
+          {
+            "name": "B update p99 — read mostly",
+            "value": 12.23,
+            "unit": "ms"
+          },
+          {
+            "name": "A read p99 — update heavy",
+            "value": 26.24,
+            "unit": "ms"
+          },
+          {
+            "name": "A update p99 — update heavy",
+            "value": 26.8,
+            "unit": "ms"
+          },
+          {
+            "name": "F read p99 — read-modify-write",
+            "value": 25.49,
+            "unit": "ms"
+          },
+          {
+            "name": "F rmw p99 — read-modify-write",
+            "value": 50.63,
+            "unit": "ms"
+          },
+          {
+            "name": "E insert p99 — short ranges",
+            "value": 50.56,
+            "unit": "ms"
+          },
+          {
+            "name": "E scan p99 — short ranges",
+            "value": 176.65,
             "unit": "ms"
           }
         ]
