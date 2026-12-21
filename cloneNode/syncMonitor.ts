@@ -39,8 +39,8 @@ function copyFailureReason(failure: { count: number; message: string } | undefin
  * stamp among the databases that have not.
  *
  * Completion and liveness are deliberately separate signals: `lastReceivedVersion` is frozen for the
- * whole bulk copy (it jumps to copyStartTime only on the post-copy end_txn), so it can only answer
- * "is it done?". `lastReceivedLocalTime` advances on every applied record, copy records included,
+ * whole bulk copy (it jumps to copyStartTime only once the copied rows are durable), so it can only
+ * answer "is it done?". `lastReceivedLocalTime` advances on every applied record, copy records included,
  * so it answers "is it still moving?".
  */
 export async function checkSyncStatus(
@@ -107,9 +107,9 @@ export async function checkSyncStatus(
 		// A missing target — an empty database, or a leader whose describe cannot report
 		// last_updated_record (RocksDB, harper#2091) — must not skip verification, or the check
 		// passes vacuously when every target is absent (#655). The received-version watermark is
-		// held at 0 for the whole bulk copy and only becomes positive via the final end_txn the
-		// sender emits at copyStartTime, so a positive watermark is the copy's own completion
-		// signal, independent of the leader's describe support.
+		// held at 0 for the whole bulk copy and only becomes positive once the final end_txn the
+		// sender emits at copyStartTime has committed, so a positive watermark is the copy's own
+		// completion signal, independent of the leader's describe support.
 		const targetTime = targetTimestamps[dbName] || 1;
 
 		// Raw version (high-precision float64) preserves the sub-millisecond precision needed for
