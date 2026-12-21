@@ -3,6 +3,7 @@ import {
 	accessSync,
 	appendFileSync,
 	readFileSync,
+	realpathSync,
 	writeFileSync,
 	mkdirSync,
 	renameSync,
@@ -20,8 +21,18 @@ import * as envMgr from '../core/utility/environment/environmentManager.js';
 import * as logger from '../core/utility/logging/harper_logger.js';
 import { isHdbInstalled } from '../core/utility/installation.js';
 import { PRODUCT_NAME } from '../core/utility/packageUtils.js';
-import { getConfiguration, flattenConfig, createConfigFile, updateConfigValue } from '../core/config/configUtils.js';
-import { composeConfigFromEnv } from '../core/config/harperConfigEnvVars.ts';
+import {
+	atomicWriteFile,
+	getConfiguration,
+	flattenConfig,
+	createConfigFile,
+	updateConfigValue,
+} from '../core/config/configUtils.js';
+import {
+	composeConfigFromEnv,
+	composeReassertedEnvConfig,
+	filterArgsAgainstRuntimeConfig,
+} from '../core/config/harperConfigEnvVars.ts';
 import assignCMDENVVariables from '../core/utility/assignCmdEnvVariables.js';
 
 import {
@@ -33,6 +44,7 @@ import {
 	DATABASES_DIR_NAME,
 	CONFIG_PARAM_MAP,
 	HARPER_CONFIG_FILE,
+	INSTALL_PROMPTS,
 	LICENSE_KEY_DIR_NAME,
 	JWT_ENUM,
 	SYSTEM_TABLE_NAMES,
@@ -54,7 +66,19 @@ import {
 	reusableCloneAttemptId,
 } from './cloneAttempt.ts';
 import { createBackoff } from '../replication/backoff.ts';
-import { CONFIG_TO_EXCLUDE_FROM_CLONE } from './configExclusions.ts';
+import { composeClonedConfigArgs } from './clonedConfig.ts';
+import {
+	CloneCodecRefusedError,
+	codecEnvToStage,
+	codecMismatchMessage,
+	configuredRocksCodec,
+	compressionArgs,
+	namesOnlyLmdb,
+	readRootCompressionRecord,
+	rootCompressionRecord,
+	setsSetting,
+	withClonedCompression,
+} from './storageCodec.ts';
 import {
 	isExplicitDatabaseSubscription,
 	isReplicatedDatabase as isReplicatedDatabaseUnder,
@@ -125,6 +149,7 @@ const VERSION_PROBE_MAX_DELAY_MS = 4000;
 const MIN_MAX_CLONE_DURATION_MS = 3600000;
 const DEFAULT_REPLICATION_PORT = '9933';
 const CLONE_ATTEMPT_ENV = 'HARPER_CLONE_ATTEMPT';
+const ROOT_COMPRESSION_RECORD_FILE = '.cloneRootCompression.json';
 
 type ParsedValues = {
 	'leader-url'?: string;
@@ -166,6 +191,7 @@ const { values } = parseArgs({
 // Compose HARPER_DEFAULT_CONFIG / HARPER_SET_CONFIG so the config-shaped reads below can
 // fall back to the JSON config env vars when no CLI flag or dedicated env var is set.
 const composedConfig = composeConfigFromEnv();
+const reassertedConfig = composeReassertedEnvConfig({});
 const leaderURL: string = values['leader-url'] || process.env.HDB_LEADER_URL;
 const leaderUsername: string = values['leader-username'] || process.env.HDB_LEADER_USERNAME;
 const leaderPassword: string = values['leader-password'] || process.env.HDB_LEADER_PASSWORD;
@@ -201,6 +227,9 @@ const usingCertAuth: boolean = !(leaderUsername && leaderPassword) && !leaderTok
 let harperLogger: any;
 let leaderReplicationURL: string;
 let hdbConfig: Record<string, any> = {};
+let unreadableConfigPath: string | undefined;
+let installTemplate: Record<string, any> = {};
+let installing = false;
 let freshClone: boolean = false;
 let shardRecord: Pick<SyncStartedMarker, 'shardAware' | 'shard' | 'shardedDatabases'> = {};
 const copyFailures = new Map<string, { count: number; message: string }>();
@@ -243,9 +272,10 @@ export async function cloneNode(): Promise<void> {
 	if (harperConfigPath) {
 		try {
 			const yamlContent: string = readFileSync(harperConfigPath, 'utf8');
-			const hdbConfigJson: Record<string, any> = yaml.parse(yamlContent);
+			const hdbConfigJson: Record<string, any> = yaml.parse(yamlContent) ?? {};
 			hdbConfig = flattenConfig(hdbConfigJson);
 		} catch (err) {
+			unreadableConfigPath = harperConfigPath;
 			log(`Error reading existing config file ${harperConfigPath} on clone: ${err}`, 'error');
 		}
 	}
@@ -278,17 +308,30 @@ export async function cloneNode(): Promise<void> {
 			joined: Boolean(resumeMarker.replicationEstablished),
 		});
 	}
-	if (!usingCertAuth && !resumeMarker) {
-		// Request to leader to verify connectivity and credentials before proceeding with clone
-		// Cannot check if cloning with WS - module initialization order prevents access to required variables
-		await leaderRequest({ operation: OPERATIONS_ENUM.GET_STATUS });
-	}
-
 	// Install Harper if this is a fresh clone or if the system database does not exist
 	const systemDBPath: string = getDBPath(SYSTEM_SCHEMA_NAME);
 	const systemExists: boolean = pathExists(systemDBPath);
-	if (freshClone || !systemExists) {
-		await installHarper();
+	installing = freshClone || !systemExists;
+	installTemplate = readInstallTemplate();
+	// Only a forced reclone gets here with `cloned: true`: that node's file is its own, not an installer's
+	if (hdbConfig?.cloned) recordRootCompression(true);
+	// Certificate auth cannot reach the leader before Harper starts: that identity is in the system database
+	let codecEnv: Record<string, string> = {};
+	let leaderConfigSnapshot: Record<string, any> | undefined;
+	if (!usingCertAuth && installing) {
+		// RocksDB keeps the codec of its first open for the whole process
+		leaderConfigSnapshot = await requestLeaderConfiguration();
+		codecEnv = codecEnvToStage(clonedConfigArgs(leaderConfigSnapshot, false), installerReadsSetting);
+	} else if (installing) {
+		codecEnv = codecEnvToStage(clonedConfigArgs(undefined, false), installerReadsSetting);
+	} else if (!usingCertAuth && !resumeMarker) {
+		// Request to leader to verify connectivity and credentials before proceeding with clone
+		await leaderRequest({ operation: OPERATIONS_ENUM.GET_STATUS });
+	}
+	if (installing) {
+		// After the preflight, so a root that fails it keeps no record and an edit before the retry counts
+		recordRootCompression(false);
+		await installHarper(codecEnv);
 	}
 
 	// Custody clone gate (#166): latch BEFORE Harper starts (and on every clone-mode boot, resume
@@ -342,7 +385,7 @@ export async function cloneNode(): Promise<void> {
 			// returns success-with-warning. Replay is cheap and safe — ensureNode upserts by node name,
 			// and a base copy already running resumes from its durable cursor rather than restarting.
 			writeSyncStartedMarker({ startedAt: syncStartedAt, replicationEstablished: false });
-			await establishReplicationSetup(syncStartedAt, resumeMarker);
+			await establishReplicationSetup(syncStartedAt, resumeMarker, leaderConfigSnapshot);
 			writeSyncStartedMarker({
 				startedAt: syncStartedAt,
 				replicationEstablished: true,
@@ -375,9 +418,10 @@ export async function cloneNode(): Promise<void> {
 		// copy ends the attempt like a missing JWT key; other setup failures keep it for a restart to resume.
 		// A refusal has nothing to resume, and a restart may be days away, so it must not inherit this attempt's
 		// ceiling; only an older binary's marker stays, since it is what makes the next start refuse too.
-		if (err instanceof CloneShardRefusedError && shardRecord.shardAware) clearSyncStartedMarker();
+		const refused = err instanceof CloneShardRefusedError || err instanceof CloneCodecRefusedError;
+		if (refused && shardRecord.shardAware) clearSyncStartedMarker();
 		await stopUnfinishedClone(`Clone from leader node ${leaderURL} failed during setup (${err})`, {
-			keepAttempt: !(err instanceof ApplicationCloneError || err instanceof CloneShardRefusedError),
+			keepAttempt: !(err instanceof ApplicationCloneError || refused),
 		});
 		return;
 	}
@@ -434,6 +478,7 @@ export async function cloneNode(): Promise<void> {
 	// Set a config value to indicate that this node has been cloned, which can be used by other processes to check clone status and prevent duplicate cloning
 	updateConfigValue(CONFIG_PARAMS.CLONED, true);
 	clearSyncStartedMarker();
+	clearRootCompressionRecord();
 	const completedAt = Date.now();
 	process.env[CLONE_COMPLETED_AT_ENV] = String(completedAt);
 	const completedAttemptId = completeCloneAttempt(rootPath, completedAt);
@@ -448,17 +493,18 @@ export async function cloneNode(): Promise<void> {
  * Must never be repeated once that succeeds (component re-extract, `npm install`, and a
  * `restartWorkers` that would tear down the replication just resumed). Failures throw uncaught.
  */
-async function establishReplicationSetup(syncStartedAt: number, priorMarker?: SyncStartedMarker): Promise<void> {
+async function establishReplicationSetup(
+	syncStartedAt: number,
+	priorMarker?: SyncStartedMarker,
+	leaderConfigSnapshot?: Record<string, any>
+): Promise<void> {
 	// Test hook: appends one line per invocation so a resume test can assert this ran exactly once
 	// across a restart. Without it the resume tests pass either way — a replayed setup also converges,
 	// so convergence alone proves nothing about whether the marker was honoured.
 	const traceFile = process.env.CLONE_SETUP_TRACE_FILE;
 	if (traceFile) appendFileSync(traceFile, `${Date.now()}\n`);
 
-	const leaderConfigData = await leaderRequest({ operation: OPERATIONS_ENUM.GET_CONFIGURATION });
-	if (!leaderConfigData.hasOwnProperty('rootPath')) {
-		throw new Error('Leader config data check failed: rootPath is missing from leader config response');
-	}
+	const leaderConfigData = await requestLeaderConfiguration();
 	const leaderStatus = await leaderClusterStatus();
 	const { databases: shardedDatabases, maps } = await readLeaderShardMaps(leaderStatus);
 	const { shard, description } = resolveShard(leaderConfigData, leaderStatus, maps, priorMarker);
@@ -470,7 +516,10 @@ async function establishReplicationSetup(syncStartedAt: number, priorMarker?: Sy
 	shardRecord = { shardAware: true, shard, shardedDatabases };
 	writeSyncStartedMarker({ startedAt: syncStartedAt, replicationEstablished: false });
 
-	const clonedConfig = cloneConfig(leaderConfigData, shard);
+	const rocksOpened = await rocksDatabasesOpened();
+	// Compression from the snapshot install was staged from, so the file names the codec this process opened
+	const clonedConfig = cloneConfig(leaderConfigData, shard, rocksOpened, leaderConfigSnapshot ?? leaderConfigData);
+	if (rocksOpened) await assertRunningCodecMatchesConfig();
 	const { registerConfirmationDefaults } = await import('../replication/knownNodes.ts');
 	const { recordLocksConfiguredFrom } = await import('../replication/recordLockConfig.ts');
 	// an environment overlay was already in this thread's settings at startup; the leader's value was not
@@ -1250,56 +1299,169 @@ async function installLeaderShardMaps(maps: any[]): Promise<void> {
 	}
 }
 
-function cloneConfig(leaderConfigData: Record<string, any>, shard: number | undefined): Record<string, any> {
+function cloneConfig(
+	leaderConfigData: Record<string, any>,
+	shard: number | undefined,
+	rocksOpened: boolean,
+	compressionLeader: Record<string, any>
+): Record<string, any> {
 	log('Cloning config from leader');
-
-	// Build base configuration with node-specific settings
-	const configData: Record<string, any> = {
-		rootpath: rootPath,
-		node_hostname: nodeHostname,
-	};
-
-	if (replicationPort) {
-		configData[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
-	}
-
-	const flattenedLeaderConfig: Record<string, any> = flattenConfig(leaderConfigData);
-	for (const [param, value] of Object.entries(flattenedLeaderConfig)) {
-		// Skip objects (except arrays) and explicitly excluded parameters
-		const isNonArrayObject = value !== null && typeof value === 'object' && !Array.isArray(value);
-		if (isNonArrayObject || CONFIG_TO_EXCLUDE_FROM_CLONE[param]) {
-			continue;
-		}
-
-		// Skip component packages/ports that reference local leader paths
-		if ((param.includes('_package') || param.includes('_port')) && value?.includes?.('hdb/components')) {
-			continue;
-		}
-
-		// Only add config if not already present in local config
-		if (!hdbConfig[param]) {
-			configData[param] = flattenedLeaderConfig[param];
-		}
-	}
-
-	// Override with local config values (excluding nested objects, but including databases array)
-	for (const [param, value] of Object.entries(hdbConfig)) {
-		const isNonArrayObject = param !== 'databases' && typeof value === 'object' && !Array.isArray(value);
-		if (isNonArrayObject) {
-			continue;
-		}
-
-		configData[param] = value;
-	}
-
-	// Apply command-line and environment variable overrides
-	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
-	Object.assign(configData, cliArgs);
+	const configData = clonedConfigArgs(leaderConfigData, rocksOpened, compressionLeader);
 	if (shard !== undefined) configData[CONFIG_PARAMS.REPLICATION_SHARD] = shard;
+	// A forced reclone carries the earlier `cloned: true`; a start after a crash here must run setup again
+	configData[CONFIG_PARAMS.CLONED] = false;
 
 	// Write final configuration to file
 	createConfigFile(configData, true);
+	// Every start writes these back over the file (core's run()), so the codec check must see them too
+	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
+	const individual = filterArgsAgainstRuntimeConfig(compressionArgs(cliArgs));
+	if (Object.keys(individual).length) updateConfigValue(undefined, undefined, individual, false, true);
 	return configData;
+}
+
+function clonedConfigArgs(
+	leaderConfigData: Record<string, any> | undefined,
+	rocksOpened: boolean,
+	compressionLeader = leaderConfigData
+): Record<string, any> {
+	const nodeArgs: Record<string, any> = { rootpath: rootPath, node_hostname: nodeHostname };
+	if (replicationPort) nodeArgs[CONFIG_PARAMS.REPLICATION_PORT] = replicationPort;
+	const cliArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
+	const configData = composeClonedConfigArgs(leaderConfigData ?? {}, hdbConfig, nodeArgs, cliArgs);
+	const engineOverride = process.env.HARPER_STORAGE_ENGINE || composedConfig.storage?.engine;
+	const installsLmdb =
+		!installing ||
+		namesOnlyLmdb(cliArgs[CONFIG_PARAMS.STORAGE_ENGINE] || installTemplate[CONFIG_PARAMS.STORAGE_ENGINE]);
+	const writesLmdb = namesOnlyLmdb(configData[CONFIG_PARAMS.STORAGE_ENGINE]);
+	const rocks = CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION;
+	const overridesWithoutCodec = (value: unknown) => value !== undefined && !setsSetting({ [rocks]: value }, rocks);
+	// As the written file resolves: createConfigFile keeps HARPER_DEFAULT_CONFIG's paths over the clone's args, each
+	// start writes individual settings over those, and HARPER_CONFIG and HARPER_SET_CONFIG apply over both
+	const storageOf = (config: Record<string, any>) =>
+		config.storage ? flattenConfig({ storage: structuredClone(config.storage) }) : {};
+	const root = recordedRootCompression() ?? (installing ? hdbConfig : {});
+	const ownLayers = [installTemplate, root, storageOf(composedConfig), cliArgs, storageOf(reassertedConfig)];
+	return withClonedCompression(configData, compressionLeader && flattenConfig(compressionLeader), ownLayers, {
+		usesRocks: rocksOpened || (engineOverride ? engineOverride !== 'lmdb' : !(installsLmdb && writesLmdb)),
+		blankRocksOverride: overridesWithoutCodec(cliArgs[rocks]) || overridesWithoutCodec(composedValue(rocks)),
+	});
+}
+
+function rootCompressionRecordPath(): string {
+	return join(rootPath, ROOT_COMPRESSION_RECORD_FILE);
+}
+
+function recordRootCompression(replace: boolean): void {
+	const path = rootCompressionRecordPath();
+	// A retry keeps the first record: the file now holds what that attempt's install or setup wrote
+	if (!replace && pathExists(path)) return;
+	if (unreadableConfigPath) {
+		throw new CloneCodecRefusedError(
+			`Could not read this root's config file at ${unreadableConfigPath}, so the clone cannot tell which ` +
+				'compression it sets; fix or remove it'
+		);
+	}
+	try {
+		mkdirSync(rootPath, { recursive: true });
+		atomicWriteFile(path, rootCompressionRecord(hdbConfig), { durable: true, ownerOnly: true });
+	} catch (error) {
+		throw new Error(`Could not record this root's compression settings at ${path}, so the clone cannot start`, {
+			cause: error,
+		});
+	}
+}
+
+/** Only an unfinished clone needs the pre-install values; a later forced reclone reads the root's file as it is then. */
+function clearRootCompressionRecord(): void {
+	try {
+		rmSync(rootCompressionRecordPath(), { force: true });
+	} catch (error) {
+		log(`Could not remove this root's compression record at ${rootCompressionRecordPath()}: ${error}`, 'error');
+	}
+}
+
+/** A root with no record was installed by something else, whose file cannot tell a chosen compression from a default. */
+function recordedRootCompression(): Record<string, any> | undefined {
+	const path = rootCompressionRecordPath();
+	let text: string;
+	try {
+		text = readFileSync(path, 'utf8');
+	} catch (error) {
+		if (error.code === 'ENOENT') return undefined;
+		throw new CloneCodecRefusedError(`Could not read this root's compression record at ${path} (${error.code})`);
+	}
+	try {
+		return readRootCompressionRecord(text);
+	} catch (error) {
+		throw new CloneCodecRefusedError(
+			`This root's compression record at ${path} cannot be used (${error.message}); restore it, or remove it to ` +
+				"let the leader's compression settings apply"
+		);
+	}
+}
+
+/** The `HDB_CONFIG` template this node installs from; the config the clone writes does not start from it. */
+function readInstallTemplate(): Record<string, any> {
+	const templatePath = assignCMDENVVariables([INSTALL_PROMPTS.HDB_CONFIG])[INSTALL_PROMPTS.HDB_CONFIG];
+	if (!templatePath) return {};
+	// Install writes over a template that is the root's config file, so once installed it no longer holds this node's own
+	if (!installing && isRootConfigFile(templatePath)) return {};
+	try {
+		return flattenConfig(yaml.parse(readFileSync(templatePath, 'utf8')) ?? {});
+	} catch (err) {
+		log(`Could not read the install template ${templatePath}: ${err}`, 'error');
+		return {};
+	}
+}
+
+function isRootConfigFile(path: string): boolean {
+	const realPath = (file: string) => {
+		try {
+			return realpathSync(file);
+		} catch {
+			return undefined;
+		}
+	};
+	const target = realPath(path);
+	return (
+		target !== undefined &&
+		[HARPER_CONFIG_FILE, HDB_CONFIG_FILE].some((name) => realPath(join(rootPath, name)) === target)
+	);
+}
+
+/** The template yields to this node's config file, which the clone writes over it. */
+function installerReadsSetting(param: string): boolean {
+	const cliEnvArgs = assignCMDENVVariables(Object.keys(CONFIG_PARAM_MAP), true);
+	if (setsSetting(cliEnvArgs, param) || composedSets(param)) return true;
+	return setsSetting(installTemplate, param) && !setsSetting(hdbConfig, param);
+}
+
+function composedValue(param: string): unknown {
+	let value: any = composedConfig;
+	for (const key of param.split('_')) value = value?.[key];
+	return value;
+}
+
+function composedSets(param: string): boolean {
+	return setsSetting({ [param]: composedValue(param) }, param);
+}
+
+async function rocksDatabasesOpened(): Promise<boolean> {
+	const { databases, databaseStorageEngines } = await import('../core/resources/databases.js');
+	const opened = [SYSTEM_SCHEMA_NAME, ...Object.keys(databases)]; // system is not enumerable
+	return opened.some((name) => databaseStorageEngines(name).has('rocksdb'));
+}
+
+async function assertRunningCodecMatchesConfig(): Promise<void> {
+	const { getRocksCompression, toRocksCompression } = await import('../core/resources/databases.js');
+	const running = getRocksCompression();
+	const configured = configuredRocksCodec(
+		envMgr.get(CONFIG_PARAMS.STORAGE_COMPRESSION),
+		envMgr.get(CONFIG_PARAMS.STORAGE_ROCKS_COMPRESSION),
+		toRocksCompression
+	);
+	if (running !== configured) throw new CloneCodecRefusedError(codecMismatchMessage(running, configured));
 }
 
 /**
@@ -1447,6 +1609,19 @@ function leaderRequest(
 	);
 }
 
+async function requestLeaderConfiguration(): Promise<Record<string, any>> {
+	const leaderConfigData = await leaderRequest({ operation: OPERATIONS_ENUM.GET_CONFIGURATION });
+	if (
+		!leaderConfigData ||
+		typeof leaderConfigData !== 'object' ||
+		Array.isArray(leaderConfigData) ||
+		!Object.hasOwn(leaderConfigData, 'rootPath')
+	) {
+		throw new Error('Leader config data check failed: rootPath is missing from leader config response');
+	}
+	return leaderConfigData;
+}
+
 function leaderHTTPTarget(): LeaderHTTPTarget {
 	return {
 		url: leaderURL,
@@ -1521,7 +1696,7 @@ function log(message: string, level: LogLevel = 'notify'): void {
 /**
  * Installs Harper as the base for the clone operation
  */
-async function installHarper(): Promise<void> {
+async function installHarper(codecEnv: Record<string, string>): Promise<void> {
 	log(`Clone installing ${PRODUCT_NAME} at root path: ${rootPath}`);
 
 	if (usingCertAuth || leaderToken) {
@@ -1541,7 +1716,18 @@ async function installHarper(): Promise<void> {
 	const { install, setIgnoreExisting } = await import('../core/utility/install/installer.js');
 
 	setIgnoreExisting(true);
-	await install();
+	const previous = Object.keys(codecEnv).map((name) => [name, process.env[name]] as const);
+	if (previous.length) log(`Installing with the cloned storage settings ${JSON.stringify(codecEnv)}`);
+	Object.assign(process.env, codecEnv);
+	try {
+		await install();
+	} finally {
+		// A later start reads them from the config file; left here they would pass for an operator's own setting
+		for (const [name, value] of previous) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
 }
 
 /**
