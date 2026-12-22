@@ -209,12 +209,9 @@ describe('trustWorkerSilence', () => {
 	});
 });
 
-// Report ages are wall-clock and measured at main-thread receipt, so a forward clock
-// step or a main-thread stall of 30s or more makes every healthy worker read silent at once. Both also open a gap
-// past two reconcile intervals between ticks, which is what the consumer refuses to confirm on.
+// Either lag opens a gap past two reconcile intervals between ticks (DESIGN item 10).
 describe('silence tracking across a clock step and a main-thread stall', () => {
 	const INTERVAL = 5_000; // subscriptionManager.ts RECONCILE_INTERVAL_MS
-	// The reconcile's own tracker, driven on cadence; returns the confirmed set after each tick.
 	function tracker() {
 		const tracking = createSilenceTracker();
 		return (liveWorkers, now) => {
@@ -244,30 +241,19 @@ describe('silence tracking across a clock step and a main-thread stall', () => {
 		assert.deepStrictEqual(tick(pool, stepped + 2 * INTERVAL), [stalled], 'a really stalled worker still confirms');
 	});
 
-	it('confirms no healthy worker after a main-thread stall past the silence threshold', () => {
+	it('confirms no healthy worker after a main-thread stall, even while its reports are still queued', () => {
+		// Main blocks for 40s. The workers keep posting, but the reports sit unreceived, so their stamps stay put
+		// across the late tick and the one after it. Two stale readings in a row would confirm on their own; the
+		// untrusted lag tick restarts the count.
 		const tick = tracker();
 		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
 		assert.deepStrictEqual(tick(healthy, NOW), []);
-		// Main blocks for 40s. The workers keep posting, but the reports sit unreceived, so their stamps stay put,
-		// and the late timer tick can run before the queue drains.
 		const resumed = NOW + 40_000;
 		assert.ok(
 			healthy.every((w) => isWorkerSilent(w, resumed)),
 			'the stall makes healthy workers read silent'
 		);
 		assert.deepStrictEqual(tick(healthy, resumed), [], 'the tick after the stall is not trusted');
-		for (const w of healthy) w.resources.updated = resumed + 10;
-		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
-		assert.deepStrictEqual(tick(healthy, resumed + 2 * INTERVAL), []);
-	});
-
-	it('confirms nothing even when the reports are still stale on the tick after the lag', () => {
-		// Two consecutive stale readings would confirm on their own; the untrusted lag tick restarts the count.
-		const tick = tracker();
-		const healthy = [worker(1, NOW - 500), worker(2, NOW - 500)];
-		assert.deepStrictEqual(tick(healthy, NOW), []);
-		const resumed = NOW + 40_000;
-		assert.deepStrictEqual(tick(healthy, resumed), []);
 		assert.ok(healthy.every((w) => isWorkerSilent(w, resumed + INTERVAL)));
 		assert.deepStrictEqual(tick(healthy, resumed + INTERVAL), []);
 		for (const w of healthy) w.resources.updated = resumed + INTERVAL + 10;
@@ -727,11 +713,11 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		}
 	});
 
-	function place(assignment) {
-		const id = ++caseId;
+	// A primary subscription: its node is the peer it dials. A different node would make it a proxied one.
+	function place(assignment, url = `wss://fence-${++caseId}:9933`) {
 		const request = {
-			url: `wss://fence-a-${id}:9933`,
-			nodes: [{ url: `wss://fence-b-${id}:9933`, name: `fence-b-${id}` }],
+			url,
+			nodes: [{ url, name: url }],
 			database: 'data',
 			assignment,
 		};
@@ -788,9 +774,8 @@ describe('a placed connection’s reports against the retired-owner fence', () =
 		const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
 		try {
 			await once(server, 'listening');
-			const connection = place(6);
+			const connection = place(6, `ws://127.0.0.1:${server.address().port}`);
 			try {
-				connection.url = `ws://127.0.0.1:${server.address().port}`;
 				await realConnect.call(connection);
 				const deadline = Date.now() + 2_000;
 				while (!reports.some(({ handler }) => handler === 'connectedToNode')) {
