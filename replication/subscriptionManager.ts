@@ -2129,7 +2129,10 @@ export async function startOnMainThread(options) {
 					existingWorkerEntry.url,
 					replicationWorkers()
 				);
-				for (const node of [existingWorkerEntry.nodes[0], ...dropped]) {
+				const moving = [existingWorkerEntry.nodes[0], ...dropped];
+				// Before any move can throw, so a retired proxy is never left listed on this host.
+				existingWorkerEntry.nodes = kept; // our own subscription, and any proxy still to retire
+				for (const node of moving) {
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;
@@ -2141,7 +2144,6 @@ export async function startOnMainThread(options) {
 					connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
 					hasMovedNodes = true;
 				}
-				existingWorkerEntry.nodes = kept; // our own subscription, and any proxy still to retire
 				if (!hasMovedNodes) {
 					logger.info(`Disconnected node ${connection.name} has no nodes to fail over to ${nextNodeName}`);
 				}
