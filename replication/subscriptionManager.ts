@@ -18,7 +18,7 @@ import { collectRecordLockStatus } from './recordLockTransport.ts';
 import { isWorkerSilent, replicationWorkers } from './replicationWorkers.ts';
 import { activeWorkerPools, isWorkerPoolActive } from '../core/server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
-import './resumeFence.ts'; // registers the main thread's resume-barrier responder
+import { onWorkerResumed } from './resumeFence.ts';
 import { lastTimeInAuditStore } from '../core/resources/nodeIdMapping.ts';
 import { LOCAL_ONLY } from '../core/resources/auditStore.ts';
 import {
@@ -285,6 +285,15 @@ export function createSilenceTracker(isSilent: (worker: any, now: number) => boo
 	let confirmed: any[] = [];
 	return {
 		confirmed: () => confirmed,
+		/**
+		 * A worker answered its resume barrier, so its loop is turning: drop it from both readings at once rather
+		 * than on the next tick. A new array, so placementPool sees the change.
+		 */
+		forget(worker: any): void {
+			if (confirmed.includes(worker)) confirmed = confirmed.filter((candidate) => candidate !== worker);
+			if (previouslySilent.includes(worker))
+				previouslySilent = previouslySilent.filter((candidate) => candidate !== worker);
+		},
 		update(liveWorkers: any[], now: number, onCadence: boolean): any[] {
 			// Only the interval timer advances the two-tick confirmation and its trust clock: two worker exits handled
 			// off cadence before queued reports drain must not confirm healthy workers silent (harper#4923).
@@ -304,6 +313,7 @@ export function createSilenceTracker(isSilent: (worker: any, now: number) => boo
 	};
 }
 const silenceTracking = createSilenceTracker();
+onWorkerResumed((worker) => silenceTracking.forget(worker));
 
 /**
  * The workers a subscription may be placed on or dispatched to right now: live membership minus the
@@ -2111,20 +2121,15 @@ export async function startOnMainThread(options) {
 				const { nodes } = failoverWorkerEntry;
 				// record which node we are now redirecting to
 				let hasMovedNodes = false;
-				for (const node of existingWorkerEntry.nodes) {
-					// A proxy this peer hosted for another node moves too; its own session would reconnect with this peer.
-					if (node !== existingWorkerEntry.nodes[0]) {
-						try {
-							retireProxy(
-								connection.database,
-								existingWorkerEntry.url,
-								node,
-								!!node.worker && replicationWorkers().includes(node.worker)
-							);
-						} catch (error) {
-							logger.warn('Error retiring failover subscription', connection.database, node.name, error);
-						}
-					}
+				// A proxy this peer hosted for another node moves too; its own session would reconnect with this peer.
+				// One whose drop could not be sent stays here, on the worker still running it, for a later retry.
+				const { nodes: kept, dropped } = retireHostedProxies(
+					existingWorkerEntry.nodes,
+					connection.database,
+					existingWorkerEntry.url,
+					replicationWorkers()
+				);
+				for (const node of [existingWorkerEntry.nodes[0], ...dropped]) {
 					if (nodes.some((n) => n.name === node.name)) {
 						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
 						continue;
@@ -2136,7 +2141,7 @@ export async function startOnMainThread(options) {
 					connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
 					hasMovedNodes = true;
 				}
-				existingWorkerEntry.nodes = [existingWorkerEntry.nodes[0]]; // only keep our own subscription
+				existingWorkerEntry.nodes = kept; // our own subscription, and any proxy still to retire
 				if (!hasMovedNodes) {
 					logger.info(`Disconnected node ${connection.name} has no nodes to fail over to ${nextNodeName}`);
 				}
