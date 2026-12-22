@@ -128,7 +128,7 @@ import {
 	urlToNodeName,
 } from './replicator.ts';
 import { redactOperationForLog } from './logRedaction.ts';
-import { afterResumeBarrier, ownsSubscriptionTruth } from './resumeFence.ts';
+import { afterResumeBarrier, armResumeFence, ownsSubscriptionTruth } from './resumeFence.ts';
 import { CopyCursorWatermark } from './copyCursorWatermark.ts';
 import {
 	CONFIRMATION_STATUS_POSITION,
@@ -5493,6 +5493,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		)
 			return;
 		this.nodeSubscriptions = nodeSubscriptions;
+		armResumeFence();
 		this.replicateTablesByDefault = replicateTablesByDefault;
 		this.emit('subscriptions-updated', nodeSubscriptions);
 	}
@@ -5521,8 +5522,6 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 			}
 		};
 		if (this.sharedStatus && ownsSubscriptionTruth(this)) stampDown();
-		// A close the resume fence holds has no later write to restore it, so it applies at the release if this
-		// session still owns the link and has not reconnected (a retired session has no marker by then).
 		else if (this.nodeSubscriptions !== undefined)
 			afterResumeBarrier(() => {
 				if (this.sharedStatus && !this.isConnected && ownsSubscriptionTruth(this)) stampDown();
