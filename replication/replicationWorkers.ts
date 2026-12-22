@@ -27,7 +27,8 @@ export function replicationWorkers(liveWorkers: any[] = workers): any[] {
  */
 export const WORKER_SILENCE_THRESHOLD_MS = 30_000;
 
-export function isWorkerSilent(worker: any, now = Date.now()): boolean {
+/** `now` is on the monotonic clock `sinceLastWorkerReport` reads (`performance.now()`). */
+export function isWorkerSilent(worker: any, now = performance.now()): boolean {
 	const silence = sinceLastWorkerReport(worker, now);
 	return silence !== undefined && silence >= WORKER_SILENCE_THRESHOLD_MS;
 }
