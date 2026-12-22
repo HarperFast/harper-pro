@@ -18,7 +18,7 @@ import { collectRecordLockStatus } from './recordLockTransport.ts';
 import { isWorkerSilent, replicationWorkers } from './replicationWorkers.ts';
 import { activeWorkerPools, isWorkerPoolActive } from '../core/server/threads/workerPools.ts';
 import { setSessionHolderReader } from './recordLockRpc.ts';
-import { answerResumeBarrier, RESUME_BARRIER_MESSAGE } from './resumeFence.ts';
+import './resumeFence.ts'; // registers the main thread's resume-barrier responder
 import { lastTimeInAuditStore } from '../core/resources/nodeIdMapping.ts';
 import { LOCAL_ONLY } from '../core/resources/auditStore.ts';
 import {
@@ -2680,7 +2680,6 @@ export async function startOnMainThread(options) {
 	onMessageByType('disconnected-from-node', disconnectedFromNode);
 	onMessageByType('connected-to-node', connectedToNode);
 	onMessageByType('request-cluster-status', requestClusterStatus);
-	onMessageByType(RESUME_BARRIER_MESSAGE, answerResumeBarrier);
 }
 
 /**
