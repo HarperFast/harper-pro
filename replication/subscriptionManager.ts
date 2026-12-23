@@ -2130,19 +2130,24 @@ export async function startOnMainThread(options) {
 					replicationWorkers()
 				);
 				const moving = [existingWorkerEntry.nodes[0], ...dropped];
-				// Before any move can throw, so a retired proxy is never left listed on this host.
 				existingWorkerEntry.nodes = kept; // our own subscription, and any proxy still to retire
 				for (const node of moving) {
-					if (nodes.some((n) => n.name === node.name)) {
-						logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
-						continue;
+					try {
+						if (nodes.some((n) => n.name === node.name)) {
+							logger.info(`Disconnected node is already failing over to ${nextNodeName} for ${connection.database}`);
+							continue;
+						}
+						if (node.endTime < Date.now()) continue; // already expired
+						nodes.push(node);
+						recordShardingWait(connection.database, node.name, false);
+						logger.info(`Failing over ${connection.database} from ${connection.name} to ${nextNodeName}`);
+						connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
+						hasMovedNodes = true;
+					} catch (error) {
+						// The rest still move; a proxy that could not stays listed here, so the next failover retries it.
+						if (node !== moving[0]) kept.push(node);
+						logger.error('Error failing over node', connection.database, node.name, error);
 					}
-					if (node.endTime < Date.now()) continue; // already expired
-					nodes.push(node);
-					recordShardingWait(connection.database, node.name, false);
-					logger.info(`Failing over ${connection.database} from ${connection.name} to ${nextNodeName}`);
-					connectToNextWorker(node, connection.database, failoverWorkerEntry.nodes[0]);
-					hasMovedNodes = true;
 				}
 				if (!hasMovedNodes) {
 					logger.info(`Disconnected node ${connection.name} has no nodes to fail over to ${nextNodeName}`);
