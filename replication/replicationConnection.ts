@@ -128,6 +128,7 @@ import {
 	urlToNodeName,
 } from './replicator.ts';
 import { redactOperationForLog } from './logRedaction.ts';
+import { afterResumeBarrier, armResumeFence, ownsSubscriptionTruth } from './resumeFence.ts';
 import { CopyCursorWatermark } from './copyCursorWatermark.ts';
 import {
 	CONFIRMATION_STATUS_POSITION,
@@ -395,6 +396,9 @@ export { CONNECTION_STATE_CONNECTED } from './sharedStatusSlots.ts';
 // Deliberately outside the 16-bit WebSocket close-code space so it can never collide with a real one, and
 // so an operator reading `lastConnectionError` can tell "the owning worker died" from "the peer closed us".
 export const WORKER_EXIT_ERROR_CODE = 100_001;
+// The owning worker is alive but its event loop has not turned over for WORKER_SILENCE_THRESHOLD_MS
+// (replicationWorkers.ts), so the main thread rebinds its subscriptions as if it had exited (harper#4923).
+export const WORKER_STALLED_ERROR_CODE = 100_002;
 // LIVENESS_STALE_MS is defined below, after PING_TIMEOUT, so it can be derived from the configured
 // keepalive window rather than a fixed default.
 export type ConnectionTruth = {
@@ -435,11 +439,11 @@ export function readConnectionTruth(
 // connection or a cache-miss retrieval connection to the same peer resolves the same buffer — and would
 // otherwise stamp these slots for a link the truth is not about, masking a dead subscription (the
 // reconcile up-corrects it to connected) or spuriously downing a healthy one. Only the connection that
-// owns the subscription may write them, checked inline below as `connection?.nodeSubscriptions !==
-// undefined`: it's the reliable marker, set by subscribe() and never set on a retrieval connection (it only
-// connect()s) or an inbound connection (no options.connection at all). It is cleared in exactly one place —
-// releaseSharedStatusOnUnsubscribe, when the peer leaves the cluster — which is how a departing session is
-// stopped from writing to a buffer a re-added membership will resolve.
+// owns the subscription may write them, checked inline below through `ownsSubscriptionTruth`, which reads
+// `connection?.nodeSubscriptions !== undefined`: it's the reliable marker, set by subscribe() and never set on
+// a retrieval connection (it only connect()s) or an inbound connection (no options.connection at all). It is
+// cleared by releaseSharedStatusOnUnsubscribe, on removal and on a stalled owner's retirement, which is how a
+// departing session is stopped from writing to a buffer a re-added membership or a replacement will resolve.
 // Checked at write time, not via the open-time `isSubscriptionConnection` snapshot, so it holds
 // regardless of subscribe()/open ordering.
 // W1 T1 (harper-pro#431): one-line truth snapshot appended to every watchdog / reconcile-net fire log,
@@ -461,10 +465,14 @@ export function formatTruthSnapshot(truth: ConnectionTruth | undefined, now: num
 //
 // The CALLER owns the ownership guard. Refusing to overwrite a state that is not CONNECTED keeps this
 // idempotent across both writers and stops it rewriting a real close code with the inferred one.
-export function stampWorkerExitDown(status: Float64Array | undefined, now: number = Date.now()): boolean {
+export function stampWorkerExitDown(
+	status: Float64Array | undefined,
+	now: number = Date.now(),
+	code: number = WORKER_EXIT_ERROR_CODE
+): boolean {
 	if (!status || status[CONNECTION_STATE_POSITION] !== CONNECTION_STATE_CONNECTED) return false;
 	status[CONNECTION_STATE_POSITION] = CONNECTION_STATE_DOWN;
-	status[LAST_ERROR_CODE_POSITION] = WORKER_EXIT_ERROR_CODE;
+	status[LAST_ERROR_CODE_POSITION] = code;
 	status[LAST_ERROR_TIME_POSITION] = now;
 	return true;
 }
@@ -498,7 +506,7 @@ export function fireCounterPositions(mechanism: string): { redundant: number; lo
 	if (index < 0) return;
 	return { redundant: FIRE_COUNTER_BASE_POSITION + index * 2, loadBearing: FIRE_COUNTER_BASE_POSITION + index * 2 + 1 };
 }
-// `isOwner` must be the same `nodeSubscriptions !== undefined` marker the truth WRITES are gated on, or a
+// `isOwner` must be the same `ownsSubscriptionTruth` gate the truth WRITES are behind, or a
 // fire from an inbound/retrieval socket is scored against truth describing a different link.
 // A buffer that has never reported liveness OR an error says nothing about the link: `deriveConnectionTruth`
 // reads all-zero as not-connected because that is the safe default for the reconcile, but scoring a fire
@@ -5122,6 +5130,10 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 	configuredNodeName?: string;
 	// The subscription half of this connection's key; differs from `url` only for a proxied failover subscription.
 	subscriptionUrl?: string;
+	// The main thread's assignment this connection serves, set from the subscribe-to-node that placed it; a
+	// primary subscription's reports carry it so a retired owner's late report cannot speak for its
+	// replacement. A proxied failover subscription has none — those reports are not owner-fenced.
+	assignment?: number;
 	// Shared-memory connection-health buffer for this outbound (db, peer) link, stashed by replicateOverWS
 	// once resolved so close()/forceReconnect() can record DOWN/error without re-resolving auditStore (W1).
 	sharedStatus?: Float64Array;
@@ -5236,6 +5248,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 					url: this.url,
 					threadId,
 					subscriptionUrl: this.subscriptionUrl,
+					assignment: this.assignment,
 					// This socket has learned nothing yet, so anything the main-thread entry still holds came
 					// from the socket this one replaces. Only the connect edge sets it; a reconcile
 					// up-correction replays the same path and must not blank a live socket's capabilities.
@@ -5479,6 +5492,7 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 		)
 			return;
 		this.nodeSubscriptions = nodeSubscriptions;
+		armResumeFence();
 		this.replicateTablesByDefault = replicateTablesByDefault;
 		this.emit('subscriptions-updated', nodeSubscriptions);
 	}
@@ -5494,17 +5508,23 @@ export class NodeReplicationConnection extends EventEmitter implements PrivatePa
 				database: this.databaseName,
 				url: this.url,
 				finished,
+				assignment: this.assignment,
 			});
 		}
 		this.isConnected = false;
-		if (this.sharedStatus && this.nodeSubscriptions !== undefined) {
+		const stampDown = () => {
 			this.sharedStatus[CONNECTION_STATE_POSITION] = CONNECTION_STATE_DOWN;
 			this.sharedStatus[CONNECTION_PATH_POSITION] = 0;
 			if (closeCode !== undefined) {
 				this.sharedStatus[LAST_ERROR_CODE_POSITION] = closeCode;
 				this.sharedStatus[LAST_ERROR_TIME_POSITION] = Date.now();
 			}
-		}
+		};
+		if (this.sharedStatus && ownsSubscriptionTruth(this)) stampDown();
+		else if (this.sharedStatus && this.nodeSubscriptions !== undefined)
+			afterResumeBarrier(() => {
+				if (this.sharedStatus && !this.isConnected && ownsSubscriptionTruth(this)) stampDown();
+			});
 	}
 	unsubscribe() {
 		this.intentionallyUnsubscribed = true;
@@ -6900,7 +6920,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// Only the owning subscription may refresh the (db, peer) truth; a paused inbound/retrieval
 				// connection sharing the buffer must not keep a dead subscription's link alive.
 				const pausedStatus = getSharedStatus();
-				if (pausedStatus && options.connection?.nodeSubscriptions !== undefined)
+				if (pausedStatus && ownsSubscriptionTruth(options.connection))
 					pausedStatus[LAST_LIVENESS_TIME_POSITION] = Date.now();
 			}
 			// Bounds a peer's stale record of our digest to one interval: its sockets to us can be on different
@@ -6962,7 +6982,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 		try {
 			const status = getSharedStatus();
 			const truth = status && deriveConnectionTruth(status);
-			const classification = classifyFire(truth, options.connection?.nodeSubscriptions !== undefined);
+			const classification = classifyFire(truth, ownsSubscriptionTruth(options.connection));
 			const counts = recordFire(status, mechanism, classification);
 			return `${formatTruthSnapshot(truth)} ${formatFireClassification(mechanism, classification, counts)}`;
 		} catch (error) {
@@ -8420,7 +8440,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 	function noteReceiveLiveness() {
 		replicationSharedStatus[RECEIVED_TIME_POSITION] = Date.now();
 		replicationSharedStatus[RECEIVING_STATUS_POSITION] = RECEIVING_STATUS_RECEIVING;
-		if (options.connection?.nodeSubscriptions !== undefined) {
+		if (ownsSubscriptionTruth(options.connection)) {
 			replicationSharedStatus[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
 			replicationSharedStatus[LAST_LIVENESS_TIME_POSITION] = replicationSharedStatus[RECEIVED_TIME_POSITION];
 		}
@@ -8633,11 +8653,17 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 							// waiting for the first post-handshake pong up to a ping interval later — otherwise a
 							// reconnected idle link reads as connected:false until then (replicationReconnect tests).
 							const handshakeStatus = getSharedStatus();
-							if (handshakeStatus && options.connection?.nodeSubscriptions !== undefined) {
+							if (handshakeStatus && ownsSubscriptionTruth(options.connection)) {
 								handshakeStatus[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
 								handshakeStatus[LAST_LIVENESS_TIME_POSITION] = Date.now();
 								if (options.connection.socket === ws)
 									handshakeStatus[CONNECTION_PATH_POSITION] = ws.dial?.path ?? PATH_PUBLIC;
+							} else if (handshakeStatus && options.connection?.nodeSubscriptions !== undefined) {
+								// No pong writes the path, so a handshake inside a resume barrier records it at the release.
+								afterResumeBarrier(() => {
+									if (ownsSubscriptionTruth(options.connection) && options.connection.socket === ws)
+										handshakeStatus[CONNECTION_PATH_POSITION] = ws.dial?.path ?? PATH_PUBLIC;
+								});
 							}
 							//const url = message[3] ?? thisNodeUrl;
 							logger.debug?.(connectionId, 'received node name:', remoteNodeName, 'db:', databaseName ?? message[2]);
@@ -12705,7 +12731,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 				// A pong confirms the link is alive in both directions; record it as the authoritative state —
 				// but only from the connection that owns the (db, peer) subscription truth (an inbound or
 				// cache-miss retrieval connection shares the buffer key and must not stamp CONNECTED for it).
-				if (options.connection?.nodeSubscriptions !== undefined) {
+				if (ownsSubscriptionTruth(options.connection)) {
 					replicationSharedStatus[CONNECTION_STATE_POSITION] = CONNECTION_STATE_CONNECTED;
 					replicationSharedStatus[LAST_LIVENESS_TIME_POSITION] = Date.now();
 				}
@@ -12720,6 +12746,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 					database: databaseName,
 					url: options.url,
 					latency,
+					assignment: options.connection?.assignment,
 					...metadata,
 				});
 				commitConnectionMetadata(metadata);
@@ -12769,6 +12796,7 @@ export function replicateOverWS(ws: ReplicationWebSocket, options: any, authoriz
 			// connectedToNode assigns latency unconditionally, so omitting it here would blank the
 			// cluster_status latency for this link until the next pong.
 			latency: options.connection.latency,
+			assignment: options.connection.assignment,
 			...metadata,
 		});
 		commitConnectionMetadata(metadata);
