@@ -4,11 +4,12 @@
  *    decryptor slot + deferred-env replay flush), workerData provider registration probe.
  *  - ambiguity refusal: injected material + on-disk key → no custody, explicit config demanded.
  *  - dormancy: no material anywhere → nothing registered, loadEnv skip/defer behavior intact.
- *  - get_key custody-name gate: 403 without bypass_auth, served with it; other keys unaffected.
+ *  - get_key custody-name gate: served only to a certificate-admitted node whose dispatch bypasses
+ *    authorization; a body bypass_auth, or either half alone, is refused; other keys unaffected.
  *  - regression (core owns get_secrets_public_key): Pro startup never registers that operation.
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readdirSync, readFileSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { generateKeyPairSync } from 'node:crypto';
@@ -181,6 +182,102 @@ describe('keyCustody component', () => {
 		assert.equal(getPrivateKeys().get(fileModule.ACTIVE_CUSTODY_KEY_NAME), pem);
 	});
 
+	it("clone over an existing install: the cloned key becomes active here, and the install's own key still decrypts", async () => {
+		custodyModule.startOnMainThread();
+		assert.equal(custodyModule.custodySource(), 'file');
+		const ownKid = core.getSecretCustody().getPublicKey().fingerprint;
+		const ownPublicPem = core.getSecretCustody().getPublicKey().publicKey;
+		// an install key dated ahead of the clone, as a restored keys directory or a clock step leaves it
+		const ownPath = join(baseDir, 'keys', fileModule.privateKeyFileNameFor(ownKid));
+		const ahead = new Date(Date.now() + 3_600_000);
+		utimesSync(ownPath, ahead, ahead);
+
+		const pem = makePem();
+		const kid = fileModule.persistActiveKeyFile(pem);
+		assert.deepEqual(
+			readdirSync(join(baseDir, 'keys')).filter((file) => file.endsWith('.pending')),
+			[]
+		);
+
+		assert.equal(custodyModule.activateFileCustodyFromDisk(), true);
+		assert.equal(core.getSecretCustody().getPublicKey().fingerprint, kid);
+		const { getPrivateKeys } = await import('#src/core/security/keys');
+		assert.equal(getPrivateKeys().get(fileModule.ACTIVE_CUSTODY_KEY_NAME), pem);
+		const underOwnKey = envFile.ENV_ENCRYPTED_PREFIX + envelope.encryptEnvelope('own-plain', ownPublicPem, ownKid);
+		assert.equal(core.getSecretDecryptor()(underOwnKey), 'own-plain');
+	});
+
+	it('an injected key is reported, and a key file on disk never replaces it', () => {
+		assert.equal(custodyModule.custodySource(), undefined);
+		const injectedPem = makePem();
+		process.env[injectedModule.SECRETS_KEY_B64_ENV] = Buffer.from(injectedPem).toString('base64');
+		custodyModule.startOnMainThread();
+		assert.equal(custodyModule.custodySource(), 'injected');
+
+		fileModule.persistActiveKeyFile(makePem());
+		assert.equal(custodyModule.activateFileCustodyFromDisk(), false);
+		assert.equal(
+			core.getSecretCustody().getPublicKey().fingerprint,
+			fileModule.kidOfPrivateKeyPem(injectedPem),
+			'the injected key is still the one in use'
+		);
+	});
+
+	it('refuses to persist a public key as the cluster key, and leaves nothing behind', () => {
+		mkdirSync(join(baseDir, 'keys'), { recursive: true });
+		assert.throws(() => fileModule.persistActiveKeyFile(fileModule.publicPemOf(makePem())));
+		assert.deepEqual(readdirSync(join(baseDir, 'keys')), []);
+	});
+
+	it('refuses to persist a private key that is not RSA, and leaves nothing behind', () => {
+		mkdirSync(join(baseDir, 'keys'), { recursive: true });
+		const ecPem = generateKeyPairSync('ec', {
+			namedCurve: 'P-256',
+			publicKeyEncoding: { type: 'spki', format: 'pem' },
+			privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+		}).privateKey;
+		assert.throws(() => fileModule.persistActiveKeyFile(ecPem), /RSA private key/);
+		assert.deepEqual(readdirSync(join(baseDir, 'keys')), []);
+	});
+
+	it('does not replace a different key that already holds the file name', () => {
+		const held = makePem();
+		const incoming = makePem();
+		mkdirSync(join(baseDir, 'keys'), { recursive: true });
+		const heldPath = join(baseDir, 'keys', fileModule.privateKeyFileNameFor(fileModule.kidOfPrivateKeyPem(incoming)));
+		writeFileSync(heldPath, held, { mode: 0o600 });
+		assert.throws(() => fileModule.persistActiveKeyFile(incoming), /holds a different key/);
+		assert.equal(readFileSync(heldPath, 'utf8'), held);
+	});
+
+	it('stops when the file name cannot be read, and replaces a file that is not a key', () => {
+		const incoming = makePem();
+		const name = fileModule.privateKeyFileNameFor(fileModule.kidOfPrivateKeyPem(incoming));
+		mkdirSync(join(baseDir, 'keys', name), { recursive: true });
+		assert.throws(() => fileModule.persistActiveKeyFile(incoming), /EISDIR/);
+		rmSync(join(baseDir, 'keys', name), { recursive: true });
+
+		writeFileSync(join(baseDir, 'keys', name), 'a key file cut short', { mode: 0o600 });
+		fileModule.persistActiveKeyFile(incoming);
+		assert.equal(readFileSync(join(baseDir, 'keys', name), 'utf8'), incoming);
+	});
+
+	it('does not activate when the key the disk makes active is not the expected one', () => {
+		const kid = fileModule.persistActiveKeyFile(makePem());
+		assert.equal(custodyModule.activateFileCustodyFromDisk(fileModule.kidOfPrivateKeyPem(makePem())), false);
+		assert.equal(core.getSecretCustody(), undefined);
+		assert.equal(custodyModule.activateFileCustodyFromDisk(kid), true);
+		assert.equal(core.getSecretCustody().getPublicKey().fingerprint, kid);
+	});
+
+	it('a refused selection is reported as disabled, and a key file does not enable it', () => {
+		custodyModule.startOnMainThread({ provider: 'vault' });
+		assert.equal(custodyModule.custodySource(), 'disabled');
+		fileModule.persistActiveKeyFile(makePem());
+		assert.equal(custodyModule.activateFileCustodyFromDisk(), false);
+		assert.equal(core.getSecretCustody(), undefined);
+	});
+
 	it('aborts instead of regenerating when key files exist but cannot be read', () => {
 		mkdirSync(join(baseDir, 'keys'), { recursive: true });
 		// unreadable by mode (non-root) and invalid as a PEM (root CI) — both count as unreadable
@@ -252,26 +349,86 @@ describe('keyCustody component', () => {
 		assert.equal(getPrivateKeys().get(fileModule.privateKeyFileNameFor(kid)), filePem);
 	});
 
-	it('get_key serves custody keys only to bypass_auth (internal / node-identity) requests', async () => {
-		assert.notEqual(getKeyExecute, undefined);
-		const { getPrivateKeys } = await import('#src/core/security/keys');
-		getPrivateKeys().set(fileModule.ACTIVE_CUSTODY_KEY_NAME, 'CUSTODY-PEM');
-		getPrivateKeys().set('unrelated.key', 'UNRELATED-PEM');
-		try {
-			// external-style request (bypass_auth stripped by the HTTP layer): refused with 403
-			await assert.rejects(getKeyExecute({ name: fileModule.ACTIVE_CUSTODY_KEY_NAME }), (error) => {
+	describe('get_key custody-name gate', () => {
+		let getPrivateKeys;
+		let runWithOperationAuthorizationBypass;
+		let SHARDING_CERTIFICATE_PRINCIPAL;
+		const custodyRequest = (extra) => ({ operation: 'get_key', name: fileModule.ACTIVE_CUSTODY_KEY_NAME, ...extra });
+		const certificateNode = () => ({ name: 'node-a', [SHARDING_CERTIFICATE_PRINCIPAL]: 'node-a' });
+		const assertRefused = (promise) =>
+			assert.rejects(promise, (error) => {
 				assert.match(error.message, /node-identity/);
 				assert.equal(error.statusCode, 403);
 				return true;
 			});
-			// node-identity / internal request: served
-			assert.equal(await getKeyExecute({ name: fileModule.ACTIVE_CUSTODY_KEY_NAME, bypass_auth: true }), 'CUSTODY-PEM');
-			// non-custody keys keep the existing behavior
-			assert.equal(await getKeyExecute({ name: 'unrelated.key' }), 'UNRELATED-PEM');
-		} finally {
+
+		before(async () => {
+			({ getPrivateKeys } = await import('#src/core/security/keys'));
+			({ runWithOperationAuthorizationBypass } =
+				await import('#src/core/server/serverHelpers/operationAuthorizationState'));
+			({ SHARDING_CERTIFICATE_PRINCIPAL } = await import('#src/replication/shardingBootstrapRpc'));
+		});
+		beforeEach(() => {
+			getPrivateKeys().set(fileModule.ACTIVE_CUSTODY_KEY_NAME, 'CUSTODY-PEM');
+			getPrivateKeys().set('unrelated.key', 'UNRELATED-PEM');
+		});
+		afterEach(() => {
 			getPrivateKeys().delete(fileModule.ACTIVE_CUSTODY_KEY_NAME);
 			getPrivateKeys().delete('unrelated.key');
-		}
+		});
+
+		it('serves a certificate-admitted node through the dispatch the replication server uses', async () => {
+			assert.notEqual(getKeyExecute, undefined);
+			// server.operation(body, { user }, false) is replicationConnection's OPERATION_REQUEST dispatch
+			const reply = await serverUtilities.operation(custodyRequest(), { user: certificateNode() }, false);
+			assert.equal(reply.message, 'CUSTODY-PEM');
+		});
+
+		it('refuses a body bypass_auth or bypassAuth, which no dispatch reads', async () => {
+			for (const spoof of [{ bypass_auth: true }, { bypassAuth: true }]) {
+				await assertRefused(getKeyExecute(custodyRequest(spoof)));
+				await assertRefused(getKeyExecute(custodyRequest({ ...spoof, hdb_user: certificateNode() })));
+				await assertRefused(
+					serverUtilities.operation(
+						custodyRequest(spoof),
+						{ user: { role: { permission: { super_user: true } } } },
+						true
+					)
+				);
+			}
+		});
+
+		it('refuses a bypassed dispatch from a node that was not admitted by certificate', async () => {
+			// what the replication server passes for a node it matched by IP address
+			for (const hdb_user of [{ name: 'node-a', replicates: true }, undefined]) {
+				await assertRefused(
+					runWithOperationAuthorizationBypass(true, () => getKeyExecute(custodyRequest({ hdb_user })))
+				);
+			}
+			// a principal string in the body is not the symbol the replication server sets
+			await assertRefused(
+				runWithOperationAuthorizationBypass(true, () =>
+					getKeyExecute(custodyRequest({ hdb_user: { name: 'node-a', shardingCertificatePrincipal: 'node-a' } }))
+				)
+			);
+			// a certificate for one node does not admit a principal claiming another name
+			await assertRefused(
+				runWithOperationAuthorizationBypass(true, () =>
+					getKeyExecute(custodyRequest({ hdb_user: { name: 'node-b', [SHARDING_CERTIFICATE_PRINCIPAL]: 'node-a' } }))
+				)
+			);
+		});
+
+		it('refuses a certificate-admitted node whose dispatch enforces authorization', async () => {
+			await assertRefused(getKeyExecute(custodyRequest({ hdb_user: certificateNode() })));
+			await assertRefused(
+				runWithOperationAuthorizationBypass(false, () => getKeyExecute(custodyRequest({ hdb_user: certificateNode() })))
+			);
+		});
+
+		it('leaves non-custody keys as they were', async () => {
+			assert.equal(await getKeyExecute({ name: 'unrelated.key' }), 'UNRELATED-PEM');
+		});
 	});
 
 	it('never registers get_secrets_public_key (core owns that operation)', async () => {

@@ -5,7 +5,7 @@
  */
 
 import { expect } from 'chai';
-import { redactOperationForLog } from '#src/replication/logRedaction';
+import { redactOperationForLog, redactOperationResponseForLog } from '#src/replication/logRedaction';
 import { UNLOGGABLE_OPERATION_FIELDS } from '#src/core/server/serverHelpers/serverUtilities';
 
 describe('redactOperationForLog', () => {
@@ -112,5 +112,26 @@ describe('redactOperationForLog', () => {
 		for (const field of UNLOGGABLE_OPERATION_FIELDS) {
 			if (field !== 'credentials') expect(out[field], field).to.equal('[redacted]');
 		}
+	});
+});
+
+describe('redactOperationResponseForLog', () => {
+	it('logs nothing of a get_key reply, whichever shape it arrives in', () => {
+		const pem = '-----BEGIN PRIVATE KEY-----';
+		expect(redactOperationResponseForLog('get_key', { message: pem, requestId: 4 })).to.equal('[redacted]');
+		expect(redactOperationResponseForLog('get_key', pem)).to.equal('[redacted]');
+	});
+
+	it('masks the private key in a get_ssh_key reply and keeps the rest', () => {
+		const out = redactOperationResponseForLog('get_ssh_key', { name: 'deploy', key: 'PRIVATE', requestId: 5 });
+		expect(out.key).to.equal('[redacted]');
+		expect(out.name).to.equal('deploy');
+		expect(out.requestId).to.equal(5);
+	});
+
+	it('returns a reply with nothing sensitive by identity', () => {
+		const reply = { requestId: 6, status: 'Available' };
+		expect(redactOperationResponseForLog('get_status', reply)).to.equal(reply);
+		expect(redactOperationResponseForLog(undefined, reply)).to.equal(reply);
 	});
 });
