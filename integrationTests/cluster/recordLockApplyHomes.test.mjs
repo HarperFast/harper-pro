@@ -116,7 +116,8 @@ suite('record_lock_apply_homes: bootstrap and refusals on a three-node cluster',
 			generation: 2,
 		});
 		assert.equal(status, 409, JSON.stringify(body));
-		assert.match(body.error, /already staged with a different home set/);
+		assert.equal(body.outcome, 'refused');
+		assert.deepEqual(body.stale, { step: 'survey', currentGeneration: 2, nodes: [names[0]] });
 		assert.equal(body.nodes[names[0]].survey.staged.generation, 2);
 		for (const name of names) assert.equal(body.nodes[name].stage, undefined);
 		// The refusal wrote nothing: the other two rows still hold generation 1 and nothing staged. (A

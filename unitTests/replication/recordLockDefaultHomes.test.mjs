@@ -257,6 +257,29 @@ describe('a database with no table, once coordinated for a lease', () => {
 describe('a default apply carries every database with a map of its own', function () {
 	this.timeout(20_000);
 
+	it('a pinned call over more databases than a default carries still reports stale before the cap', async () => {
+		const many = Array.from({ length: MAX_EXPLICIT_DATABASES + 2 }, (_, index) => `db${index}`);
+		const active = { generation: 2, homes: ['a', 'b'], digest: digestOf(2, ['a', 'b'], 'default') };
+		const peers = {
+			self: () => 'a',
+			async send(node, operation) {
+				if (operation.action !== 'survey') throw new Error(`unexpected ${operation.action}`);
+				// Each reply stays within the per-reply bound; together they exceed what a default carries.
+				const explicit = node === 'a' ? many.slice(0, many.length / 2) : many.slice(many.length / 2);
+				return { node, active, highestActedOn: 2, supportsFenced: true, explicit };
+			},
+		};
+		const error = await applyHomes({ default: true, homes: ['a'], quiesce: ['a', 'b'], generation: 2 }, peers).catch(
+			(caught) => caught
+		);
+		assert.strictEqual(error.statusCode, 409);
+		assert.deepStrictEqual(error.http_resp_msg.stale, { step: 'survey', currentGeneration: 2, nodes: ['a', 'b'] });
+		await assert.rejects(
+			applyHomes({ default: true, homes: ['a'], quiesce: ['a', 'b'] }, peers),
+			/more than the 10000 a default transition carries/
+		);
+	});
+
 	it("carries the initiating node's own rows, and refuses an initiator outside quiesce", async () => {
 		const rows = new Map([
 			['a', undefined],
